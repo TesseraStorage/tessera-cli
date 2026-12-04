@@ -742,6 +742,25 @@ func (r *Remote) DeleteObject(ctx context.Context, objectID string) error {
 	return nil
 }
 
+// withDownloadShardFailures appends a WithDownloadShardFailures option when
+// TESSERA_LOG_SHARD_FAILURES is set, so a probe/benchmark can opt into a
+// structured per-failure stderr line without changing default CLI output or
+// behavior for normal users. Additive-only: no new flag, no JSON field, no
+// change to exit codes.
+//
+// Line format: "SHARDFAIL host=<hex pubkey> slab=<index> kind=<token>"
+// using the same kind tokens as tessera-sdk's (Rust) probe report
+// (out_of_funds / transport / host_refused_other / unknown), so either
+// client's log can feed the same parser.
+func withDownloadShardFailures() []siastorage.DownloadOption {
+	if os.Getenv("TESSERA_LOG_SHARD_FAILURES") == "" {
+		return nil
+	}
+	return []siastorage.DownloadOption{siastorage.WithDownloadShardFailures(func(f siastorage.ShardFailure) {
+		fmt.Fprintf(os.Stderr, "SHARDFAIL host=%s slab=%d kind=%s\n", f.HostKey.String(), f.SlabIndex, f.Kind)
+	})}
+}
+
 // Download streams an object to a local file atomically and sets its mtime to
 // the recorded source mtime so subsequent runs agree it is unchanged.
 func (r *Remote) Download(ctx context.Context, info PathInfo, dest string, mode os.FileMode) (int64, error) {
@@ -770,7 +789,7 @@ func (r *Remote) downloadRangeHash(ctx context.Context, info PathInfo, dest stri
 	if err != nil {
 		return 0, "", fmt.Errorf("fetch %s (object %s): %w — if this persists, run 'tessera index --rebuild'", info.Path, shortHash(info.ObjectID), err)
 	}
-	rc, err := r.sdk.Download(obj, rng.downloadOptions()...)
+	rc, err := r.sdk.Download(obj, append(rng.downloadOptions(), withDownloadShardFailures()...)...)
 	if err != nil {
 		return 0, "", fmt.Errorf("download %s: %w", info.Path, err)
 	}
