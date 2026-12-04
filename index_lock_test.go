@@ -32,13 +32,19 @@ func TestUpdateIndexConcurrentDoesNotDropWrites(t *testing.T) {
 			// a caller that wants its write to land under real concurrency
 			// must retry. This mirrors what a long-lived process (a sync
 			// watcher) would do between its own periodic update attempts.
+			// The lock is per process, so these goroutines take turns, and
+			// each turn fsyncs the index. A fixed 200-try budget ran out on
+			// a slow CI runner before every writer got a turn. Wait long
+			// enough for twenty serialized writes, and still fail if a live
+			// lock is never released.
+			deadline := time.Now().Add(10 * time.Second)
 			var err error
-			for attempt := 0; attempt < 200; attempt++ {
+			for {
 				err = updateIndex(func(idx *Index) error {
 					idx.put(PathInfo{Path: path, Name: path, ObjectID: "obj-" + path, Size: 1})
 					return nil
 				})
-				if err == nil {
+				if err == nil || !time.Now().Before(deadline) {
 					break
 				}
 				time.Sleep(time.Millisecond)
