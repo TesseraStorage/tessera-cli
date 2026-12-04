@@ -11,9 +11,11 @@ import (
 )
 
 // cmdMv renames or moves a stored file (or folder) without transferring data.
-// The indexer keeps the same object id; a tombstone at the old path tells
-// tessera sync on every machine to drop the local copy there instead of
-// uploading it again.
+// Reattach runs on the current index entry only, so only the current copy
+// moves. If the file has an earlier version, the newest earlier version
+// becomes the current file at the old path; otherwise the old path is empty.
+// The object id is unchanged. Local sync state records the move so this
+// machine does not upload the old path again.
 func cmdMv(args []string) {
 	cfg, err := loadConfig()
 	if err != nil {

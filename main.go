@@ -260,8 +260,10 @@ Rename or move a stored file or folder without transferring its data.
 A destination ending in / or an existing remote folder keeps the file name.
 A source that names a remote folder (prefix) moves every file under it.
 
-The object id, size, SHA-256 and modification time stay the same. The old
-path is marked deleted.
+The object id, size, SHA-256 and modification time stay the same. It moves
+only the current copy. If the file has an earlier version, the newest earlier
+version becomes the current file at the old path; otherwise the old path is
+empty.
 
   --force   Replace an existing destination (it is moved to the trash)
   --json    Print a machine-readable result
