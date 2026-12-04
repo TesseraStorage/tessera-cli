@@ -108,6 +108,34 @@ func TestCommandHelpCoversFileCommands(t *testing.T) {
 	}
 }
 
+// TestMvHelpDescribesCurrentCopyOnly locks the mv help and README to what
+// cmdMv does: Reattach the current index entry only. An earlier version, if
+// any, becomes the file at the old path; the old path is not marked deleted.
+func TestMvHelpDescribesCurrentCopyOnly(t *testing.T) {
+	const sentence = "It moves only the current copy. If the file has an earlier version, the newest earlier version becomes the current file at the old path; otherwise the old path is empty."
+	help := strings.Join(strings.Fields(commandHelp["mv"]), " ")
+	if !strings.Contains(help, sentence) {
+		t.Fatalf("mv help = %q, want %q", help, sentence)
+	}
+	if strings.Contains(help, "marked deleted") {
+		t.Fatalf("mv help still says the old path is marked deleted: %q", help)
+	}
+	if commandHelp["move"] != commandHelp["mv"] || commandHelp["rename"] != commandHelp["mv"] {
+		t.Fatal("move and rename must show the same help as mv")
+	}
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(strings.Fields(string(readme)), " ")
+	if !strings.Contains(text, sentence) {
+		t.Fatal("README mv row does not describe moving only the current copy")
+	}
+	if strings.Contains(text, "old path is marked deleted") {
+		t.Fatal("README still says the old path is marked deleted")
+	}
+}
+
 func TestReadinessNoticeShownOncePerState(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
