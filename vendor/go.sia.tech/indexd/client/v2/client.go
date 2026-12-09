@@ -29,10 +29,14 @@ const defaultConnectTimeout = 10 * time.Second
 type transport struct {
 	connectTimeout time.Duration
 
-	mu     sync.Mutex
-	dialCh chan struct{} // signals dial completion
-	tc     rhp.TransportClient
+	mu      sync.Mutex
+	dialCh  chan struct{} // signals dial completion
+	tc      rhp.TransportClient
+	release context.CancelFunc // cancels the live dial context once the connection is closed
 }
+
+// dialSiamux is siamux.Dial. Tests replace it to observe the dial context.
+var dialSiamux = siamux.Dial
 
 func (t *transport) close() {
 	t.mu.Lock()
@@ -42,6 +46,10 @@ func (t *transport) close() {
 		t.tc.Close()
 	}
 	t.tc = nil
+	if t.release != nil {
+		t.release()
+		t.release = nil
+	}
 }
 
 func (t *transport) reset() {
@@ -52,6 +60,42 @@ func (t *transport) reset() {
 		t.tc.Close()
 		t.tc = nil
 	}
+	if t.release != nil {
+		t.release()
+		t.release = nil
+	}
+}
+
+// dialCancelGuard lets sibling dials and the connect deadline abort an
+// attempt without cancelling a connection that has already been kept.
+// siamux.Upgrade closes the raw conn when its context is cancelled, and that
+// close races the goroutine watching the context: a watcher that has not
+// reached its select yet treats done and cancelled as both ready and closes
+// the conn about half the time. Once an attempt is sealed, abort is a no-op
+// and the context stays active for the life of the connection.
+type dialCancelGuard struct {
+	cancel context.CancelFunc
+
+	mu        sync.Mutex
+	sealed    bool
+	cancelled bool
+}
+
+func (g *dialCancelGuard) abort() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.sealed {
+		return
+	}
+	g.cancelled = true
+	g.cancel()
+}
+
+func (g *dialCancelGuard) seal() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.sealed = true
+	return g.cancelled
 }
 
 func (t *transport) dial(ctx context.Context, hostKey types.PublicKey, addresses []chain.NetAddress) (rhp.TransportClient, error) {
@@ -96,6 +140,8 @@ func (t *transport) dial(ctx context.Context, hostKey types.PublicKey, addresses
 
 	var wg sync.WaitGroup
 	sema := make(chan struct{}, 2)
+	// dialCtx bounds every attempt. It is not the context passed to a
+	// winning siamux dial: cancelling that context drops the connection.
 	var dialCtx, dialCancel = context.WithTimeout(ctx, t.connectTimeout)
 	defer dialCancel()
 
@@ -114,33 +160,58 @@ top:
 				<-sema
 				wg.Done()
 			}()
-			var transport rhp.TransportClient
-			var err error
-			switch addr.Protocol {
-			case siamux.Protocol:
-				transport, err = siamux.Dial(dialCtx, addr.Address, hostKey)
-			// TODO: re-enable QUIC once we have increased the max streams on the host side
-			/*case quic.Protocol:
-			transport, err = quic.Dial(dialCtx, addr.Address, hostKey)*/
-			default:
+			// QUIC stays disabled until the host raises its stream limit.
+			// Non-siamux addresses still take a dial slot and then return,
+			// the same as before.
+			if addr.Protocol != siamux.Protocol {
 				return
 			}
-			connectErrs[i] = err
-			if err != nil || dialCtx.Err() != nil {
-				// failed to connect or already connected elsewhere
-				if err == nil {
+
+			// Background, not dialCtx. A child of dialCtx would be cancelled
+			// when a sibling connects or the deadline fires, including the
+			// sibling that won.
+			attemptCtx, attemptCancel := context.WithCancel(context.Background())
+			guard := &dialCancelGuard{cancel: attemptCancel}
+			stop := make(chan struct{})
+			var stopOnce sync.Once
+			stopAbort := func() { stopOnce.Do(func() { close(stop) }) }
+			go func() {
+				select {
+				case <-dialCtx.Done():
+					guard.abort()
+				case <-stop:
+				}
+			}()
+
+			transport, err := dialSiamux(attemptCtx, addr.Address, hostKey)
+			// Seal before anything else cancels dialCtx. abort after seal
+			// does not touch the connection.
+			cancelled := guard.seal()
+			stopAbort()
+			if err != nil || cancelled {
+				if transport != nil {
 					_ = transport.Close()
 				}
+				attemptCancel()
+				if err == nil {
+					err = context.Canceled
+				}
+				connectErrs[i] = err
 				return
 			}
-			dialCancel()
+
 			t.mu.Lock()
 			if t.tc == nil {
 				t.tc = transport
-			} else {
-				_ = transport.Close()
+				t.release = attemptCancel
+				t.mu.Unlock()
+				// Drop the other attempts. This one is sealed.
+				dialCancel()
+				return
 			}
 			t.mu.Unlock()
+			_ = transport.Close()
+			attemptCancel()
 		}(i, addr)
 	}
 	// wait for all dial attempts to finish
@@ -164,6 +235,10 @@ type Client struct {
 	mu             sync.Mutex // protects the fields below
 	cachedSettings map[types.PublicKey]proto.HostSettings
 	transports     map[types.PublicKey]*transport
+}
+
+func (c *Client) Provider() *Provider {
+	return c.hosts
 }
 
 func (c *Client) resetTransport(hostKey types.PublicKey) {

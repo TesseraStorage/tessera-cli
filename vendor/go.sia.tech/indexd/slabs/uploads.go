@@ -3,6 +3,7 @@ package slabs
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -21,7 +22,7 @@ type Shard struct {
 // the given hosts must all be good and be sufficiently spaced apart. It returns
 // the (root, host) pairs that were successfully migrated; the caller is
 // responsible for persisting them.
-func (m *Migrator) uploadShards(ctx context.Context, slab Slab, shards [][]byte, available []types.PublicKey, log *zap.Logger) ([]Shard, error) {
+func (m *Migrator) uploadShards(ctx context.Context, slab Slab, shards [][]byte, available []types.PublicKey, priority []int, log *zap.Logger) ([]Shard, error) {
 	if len(slab.Sectors) != len(shards) {
 		panic(fmt.Sprintf("slab %s has %d sectors but %d shards", slab.ID, len(slab.Sectors), len(shards))) // developer error
 	}
@@ -53,15 +54,41 @@ func (m *Migrator) uploadShards(ctx context.Context, slab Slab, shards [][]byte,
 		return host, release, ok
 	}
 
-	var wg sync.WaitGroup
-	sema := make(chan struct{}, 10)
-	var migratedMu sync.Mutex
-	migrated := make([]Shard, 0, len(shards))
-top:
+	// When there are fewer destinations than shards, a parallel upload lets
+	// any shard take the last host. Place a lost or blocked-host shard
+	// before a shard that is still on a usable host (a refreshed contract),
+	// and do it one at a time so the urgent shard cannot lose the race.
+	type uploadItem struct {
+		index    int
+		priority int
+	}
+	items := make([]uploadItem, 0, len(shards))
 	for i := range shards {
 		if shards[i] == nil {
 			continue
 		}
+		p := 1
+		if priority != nil {
+			p = priority[i]
+		}
+		items = append(items, uploadItem{index: i, priority: p})
+	}
+	scarce := len(items) > len(available)
+	if scarce {
+		slices.SortStableFunc(items, func(a, b uploadItem) int { return a.priority - b.priority })
+	}
+	concurrency := 10
+	if scarce {
+		concurrency = 1
+	}
+
+	var wg sync.WaitGroup
+	sema := make(chan struct{}, concurrency)
+	var migratedMu sync.Mutex
+	migrated := make([]Shard, 0, len(shards))
+top:
+	for _, item := range items {
+		i := item.index
 
 		select {
 		case <-ctx.Done():

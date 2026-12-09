@@ -47,7 +47,7 @@ func connectSDK(ctx context.Context, cfg *Config) (*siastorage.SDK, func(), erro
 		ServiceURL:  cfg.IndexerURL,
 	})
 
-	sdk, err := builder.SDK(appKey)
+	sdk, err := builder.SDK(appKey, hs()...)
 	if err != nil {
 		if looksLikeAuthError(err) {
 			return nil, nil, explainAuthFailure(cfg, err)

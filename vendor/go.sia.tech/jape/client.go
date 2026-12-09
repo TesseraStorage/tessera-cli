@@ -3,13 +3,20 @@ package jape
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/klauspost/compress/gzhttp"
 )
+
+// httpClient is used for every request. Its transport advertises zstd and gzip
+// support and transparently decompresses responses.
+var httpClient = &http.Client{
+	Transport: gzhttp.Transport(http.DefaultTransport),
+}
 
 // A Client provides methods for interacting with an API server.
 type Client struct {
@@ -20,23 +27,23 @@ type Client struct {
 func (c *Client) req(ctx context.Context, method string, route string, data, resp interface{}) error {
 	var body io.Reader
 	if data != nil {
-		js, _ := json.Marshal(data)
+		js, _ := marshalJSON(data)
 		body = bytes.NewReader(js)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, fmt.Sprintf("%v%v", c.BaseURL, route), body)
 	if err != nil {
 		panic(err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", applicationJSON)
 	if c.Password != "" {
 		req.SetBasicAuth("", c.Password)
 	}
-	r, err := http.DefaultClient.Do(req)
+	r, err := httpClient.Do(req)
 	if err != nil {
 		return err
 	}
-	defer io.Copy(io.Discard, r.Body)
 	defer r.Body.Close()
+	defer io.Copy(io.Discard, r.Body)
 	if !(200 <= r.StatusCode && r.StatusCode < 300) {
 		err, _ := io.ReadAll(r.Body)
 		return errors.New(strings.TrimSpace(string(err)))
@@ -44,7 +51,7 @@ func (c *Client) req(ctx context.Context, method string, route string, data, res
 	if resp == nil {
 		return nil
 	}
-	return json.NewDecoder(r.Body).Decode(resp)
+	return decodeJSON(r.Body, resp)
 }
 
 // GET performs a GET request, decoding the response into r.

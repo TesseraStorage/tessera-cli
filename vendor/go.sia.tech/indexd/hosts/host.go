@@ -144,6 +144,8 @@ type (
 		AccountFunding         types.Currency      `json:"accountFunding"`
 		TotalSpent             types.Currency      `json:"totalSpent"`
 		StuckSince             time.Time           `json:"stuckSince,omitempty"`
+		R1                     *int                `json:"r1,omitempty"`
+		R2                     *int                `json:"r2,omitempty"`
 	}
 )
 
@@ -163,6 +165,8 @@ type (
 		Latitude      float64            `json:"latitude"`
 		Longitude     float64            `json:"longitude"`
 		GoodForUpload bool               `json:"goodForUpload"`
+		R1            *int               `json:"r1,omitempty"`
+		R2            *int               `json:"r2,omitempty"`
 	}
 
 	// StuckHost contains the public key of a stuck host and the time it
@@ -242,6 +246,13 @@ func (h *Host) IsGood() bool {
 	return h.Usability.Usable() && !h.Blocked
 }
 
+// IsGoodForServicing returns true if the host is good enough to service an
+// EXISTING contract (fund, renew, pin, prune) even if it has stopped
+// accepting brand new contracts. See Usability.UsableForServicing.
+func (h *Host) IsGoodForServicing() bool {
+	return h.Usability.UsableForServicing() && !h.Blocked
+}
+
 // GoodForUpload returns true if the host is good and can receive new sectors.
 // It mirrors the host-level checks of the store's good_for_upload predicate
 // except for the check on whether the host has a contract with capacity > size.
@@ -289,6 +300,25 @@ var GoodUsability = Usability{
 
 // Usable returns true if all checks passed.
 func (u Usability) Usable() bool {
+	return u == GoodUsability
+}
+
+// UsableForServicing returns true if all checks passed EXCEPT
+// AcceptingContracts. It's used for operations that act on a contract the
+// host ALREADY has (funding an existing account, renewing, pinning more
+// data to existing capacity, pruning) rather than forming a new one.
+//
+// TESSERA FORK (2026-11-27) -- Sonnet packet "nonrevisable-host-handed-out" /
+// FINDINGS-fundability-predicates-audit-2026-11-27.md: Usable() bundles
+// AcceptingContracts (the host's advertised willingness to take BRAND NEW
+// business, e.g. false because it's full) into the same gate used for
+// servicing data the host already holds. A host can legitimately be full
+// (not accepting new contracts) while still needing continued funding,
+// renewal, pinning, or pruning of what it already has -- those four
+// operations should not be denied just because the host stopped taking new
+// customers. Only contract FORMATION should require AcceptingContracts.
+func (u Usability) UsableForServicing() bool {
+	u.AcceptingContracts = true // normalize the one field this check ignores
 	return u == GoodUsability
 }
 

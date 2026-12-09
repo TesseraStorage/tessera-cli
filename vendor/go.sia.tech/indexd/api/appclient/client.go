@@ -104,6 +104,10 @@ func Sign(appKey types.PrivateKey, validUntil time.Time, method, endpointURL str
 	return u, body, nil
 }
 
+// DoRequest performs an HTTP request with the given method, URL, body, and
+// Accept header, and returns the response body. It returns an HTTPError for
+// non-2xx responses and an error when the response content type does not
+// match accept.
 func DoRequest(ctx context.Context, method string, u *url.URL, body io.Reader, accept string) (io.ReadCloser, error) {
 	if u == nil {
 		return nil, errors.New("nil URL")

@@ -224,19 +224,24 @@ type Provider struct {
 
 	mu      sync.Mutex // protects the fields below
 	metrics map[types.PublicKey]*hostMetric
+	m1      map[types.PublicKey]*int
+	m2      map[types.PublicKey]*int
 
 	// globalReadThroughput and globalWriteThroughput are network-wide EMAs of
 	// bulk transfer throughput in bytes/second, used by Read/WriteEstimate to
 	// size adaptive racing.
 	globalReadThroughput  rpcAverage
 	globalWriteThroughput rpcAverage
+
+	Q1 bool
+	Q2 bool
 }
 
-func (p *Provider) sortHosts(hosts []types.PublicKey) {
+func (p *Provider) sortHosts(hosts []types.PublicKey, write bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	sort.SliceStable(hosts, func(i, j int) bool {
-		return p.cmpMetrics(hosts[i], hosts[j]) < 0
+		return p.cmpMetrics(hosts[i], hosts[j], write) < 0
 	})
 }
 
@@ -252,9 +257,31 @@ func (p *Provider) sortHosts(hosts []types.PublicKey) {
 //     shards.
 //  4. Among unsampled hosts (rare; only seen before any samples land),
 //     lower current inflight wins so concurrent pickers spread out.
-func (p *Provider) cmpMetrics(a, b types.PublicKey) int {
+func (p *Provider) cmpMetrics(a, b types.PublicKey, write bool) int {
 	am, aok := p.metrics[a]
 	bm, bok := p.metrics[b]
+
+	var m map[types.PublicKey]*int
+	on := false
+	if write {
+		m, on = p.m2, p.Q2
+	} else {
+		m, on = p.m1, p.Q1
+	}
+	if on {
+		var af, bf float64
+		if aok {
+			af = am.rpcFailRate.Value()
+		}
+		if bok {
+			bf = bm.rpcFailRate.Value()
+		}
+		if c := cmp.Compare(af, bf); c != 0 {
+			return c
+		}
+		return cn(m[a], m[b])
+	}
+
 	if !aok && !bok {
 		return 0
 	} else if !aok {
@@ -278,6 +305,17 @@ func (p *Provider) cmpMetrics(a, b types.PublicKey) int {
 	aw := at / float64(am.inflight()+1)
 	bw := bt / float64(bm.inflight()+1)
 	return cmp.Compare(bw, aw)
+}
+
+func cn(a, b *int) int {
+	if a == nil && b == nil {
+		return 0
+	} else if a == nil {
+		return 1
+	} else if b == nil {
+		return -1
+	}
+	return cmp.Compare(*a, *b)
 }
 
 // metric returns the per-host metric pointer, creating it on
@@ -421,11 +459,12 @@ func (p *Provider) PickWrite(candidates []types.PublicKey) (host types.PublicKey
 	if len(candidates) == 0 {
 		return types.PublicKey{}, nil, candidates, false
 	}
+	p.rm()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	best := 0
 	for i := 1; i < len(candidates); i++ {
-		if p.cmpMetrics(candidates[i], candidates[best]) < 0 {
+		if p.cmpMetrics(candidates[i], candidates[best], true) < 0 {
 			best = i
 		}
 	}
@@ -455,10 +494,11 @@ func (p *Provider) PickReads(candidates []types.PublicKey, n int) (picked []type
 		}
 	}
 
+	p.rm()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	sort.SliceStable(sorted, func(i, j int) bool {
-		return p.cmpMetrics(sorted[i], sorted[j]) < 0
+		return p.cmpMetrics(sorted[i], sorted[j], false) < 0
 	})
 	if len(sorted) < n {
 		return nil, nil, sorted
@@ -485,11 +525,12 @@ func (p *Provider) HostQueue() (*HostQueue, error) {
 	if err != nil {
 		return nil, err
 	}
+	p.sm(hosts)
 	hostKeys := make([]types.PublicKey, 0, len(hosts))
 	for _, host := range hosts {
 		hostKeys = append(hostKeys, host.PublicKey)
 	}
-	p.sortHosts(hostKeys)
+	p.sortHosts(hostKeys, false)
 	return &HostQueue{
 		hosts:    hostKeys,
 		attempts: make(map[types.PublicKey]int),
@@ -503,13 +544,14 @@ func (p *Provider) UploadQueue() (*HostQueue, error) {
 	if err != nil {
 		return nil, err
 	}
+	p.sm(hosts)
 	hostKeys := make([]types.PublicKey, 0, len(hosts))
 	for _, host := range hosts {
 		if host.GoodForUpload {
 			hostKeys = append(hostKeys, host.PublicKey)
 		}
 	}
-	p.sortHosts(hostKeys)
+	p.sortHosts(hostKeys, true)
 	return &HostQueue{
 		hosts:    hostKeys,
 		attempts: make(map[types.PublicKey]int),
@@ -527,8 +569,55 @@ func (p *Provider) Prioritize(hosts []types.PublicKey) []types.PublicKey {
 		}
 		filtered = append(filtered, host)
 	}
-	p.sortHosts(filtered)
+
+	if p.on() {
+		if infos, err := p.store.UsableHosts(); err == nil {
+			p.sm(infos)
+		}
+	}
+
+	p.sortHosts(filtered, false)
+
 	return filtered
+}
+
+func (p *Provider) on() bool {
+	return p.Q1 || p.Q2
+}
+
+func (p *Provider) sm(infos []hosts.HostInfo) {
+	if !p.on() {
+		return
+	}
+	a, b := mf(infos)
+	p.mu.Lock()
+	p.m1, p.m2 = a, b
+	p.mu.Unlock()
+}
+
+func (p *Provider) rm() {
+	if !p.on() {
+		return
+	}
+	p.mu.Lock()
+	have := p.m1 != nil || p.m2 != nil
+	p.mu.Unlock()
+	if have {
+		return
+	}
+	if infos, err := p.store.UsableHosts(); err == nil {
+		p.sm(infos)
+	}
+}
+
+func mf(infos []hosts.HostInfo) (a, b map[types.PublicKey]*int) {
+	a = make(map[types.PublicKey]*int, len(infos))
+	b = make(map[types.PublicKey]*int, len(infos))
+	for _, h := range infos {
+		a[h.PublicKey] = h.R1
+		b[h.PublicKey] = h.R2
+	}
+	return a, b
 }
 
 // UsableHosts returns all usable hosts in an arbitrary order.

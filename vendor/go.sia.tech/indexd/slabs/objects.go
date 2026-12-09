@@ -175,6 +175,14 @@ var (
 	// ErrObjectUnpinnedSlab is returned when an user attempts to save an
 	// object containing a slab that is not pinned to their account.
 	ErrObjectUnpinnedSlab = errors.New("object contains unpinned slab")
+	// ErrObjectDuplicateSlab is returned when the object references the same
+	// slab more than once.
+	//
+	// TESSERA FORK (2026-11-19) -- Sonnet packet "indexd cherry-picks": ported
+	// from upstream commit c4d5fc1a ("reject pinning objects with duplicate
+	// slabs"). Additive-only validation; does not change the happy path for
+	// an object with no duplicate slabs.
+	ErrObjectDuplicateSlab = errors.New("object contains duplicate slab")
 )
 
 // ID returns the object's ID, which is a hash of its slabs.
@@ -281,6 +289,27 @@ func (m *SlabManager) Object(ctx context.Context, account proto.Account, key typ
 	return m.store.Object(account, key)
 }
 
+// AccountPurge reports what PurgeAccountFiles removed (TESSERA FORK, Money-10).
+type AccountPurge struct {
+	Objects int64 `json:"objects"`
+	Slabs   int64 `json:"slabs"`
+}
+
+// PurgeAccountFiles deletes all of the account's objects and unpins all of its
+// slabs; the slabs are pruned from hosts by the background slab pruner. The
+// account itself is kept (TESSERA FORK, Money-10 stage 2: trial-expiry cleanup).
+func (m *SlabManager) PurgeAccountFiles(ctx context.Context, account proto.Account) (AccountPurge, error) {
+	return m.store.PurgeAccountFiles(account)
+}
+
+// PurgeAccountFilesUserInitiated does the same removal as PurgeAccountFiles
+// but for a user-initiated purge-data command (Sonnet packet
+// "client-actions-audit-and-purge-data", 2026-11-16): no funding_paused
+// requirement, usable at any balance.
+func (m *SlabManager) PurgeAccountFilesUserInitiated(ctx context.Context, account proto.Account) (AccountPurge, error) {
+	return m.store.PurgeAccountFilesUserInitiated(account)
+}
+
 // DeleteObject deletes the object with the given key for the given account.
 // Slabs that were referenced by the object and are no longer referenced by any
 // of the account's objects are unpinned and queued for deletion.
@@ -291,16 +320,40 @@ func (m *SlabManager) DeleteObject(ctx context.Context, account proto.Account, o
 // PinObject pin the given object for the given account. If an object with
 // the same ID already exists for the account, it is overwritten.
 func (m *SlabManager) PinObject(ctx context.Context, account proto.Account, obj PinObjectRequest) error {
-	if len(obj.Slabs) == 0 {
-		return ErrObjectMinimumSlabs
-	} else if len(obj.EncryptedMetadata) > MaxMetadataSize {
-		return fmt.Errorf("%w: got %d bytes", ErrObjectMetadataLimitExceeded, len(obj.EncryptedMetadata))
-	} else if pinnedObjectID(obj.Slabs) != obj.ID {
-		return fmt.Errorf("%w: object ID does not match slabs", ErrInvalidObjectSignature)
+	if err := validatePinObjectRequest(obj); err != nil {
+		return err
 	} else if err := obj.VerifySignatures(types.PublicKey(account)); err != nil {
 		return err
 	}
 	return m.store.PinObject(account, obj)
+}
+
+// validatePinObjectRequest checks the object's basic shape -- slab count,
+// metadata size, ID-matches-slabs, and (TESSERA FORK, 2026-11-19, Sonnet
+// packet "indexd cherry-picks", ported from upstream commit c4d5fc1a "reject
+// pinning objects with duplicate slabs") that no slab ID is referenced more
+// than once. This runs before signature verification, same order as
+// upstream's PinObjectRequest.Validate, so a malformed request is rejected
+// before paying the cost of a signature check. Additive-only: a well-formed
+// object with no duplicate slab IDs takes exactly the same path as before
+// this check existed.
+func validatePinObjectRequest(obj PinObjectRequest) error {
+	switch {
+	case len(obj.Slabs) == 0:
+		return ErrObjectMinimumSlabs
+	case len(obj.EncryptedMetadata) > MaxMetadataSize:
+		return fmt.Errorf("%w: got %d bytes", ErrObjectMetadataLimitExceeded, len(obj.EncryptedMetadata))
+	case pinnedObjectID(obj.Slabs) != obj.ID:
+		return fmt.Errorf("%w: object ID does not match slabs", ErrInvalidObjectSignature)
+	}
+	seen := make(map[SlabID]struct{}, len(obj.Slabs))
+	for i, slab := range obj.Slabs {
+		if _, ok := seen[slab.ID]; ok {
+			return fmt.Errorf("%w: slab %d: %v", ErrObjectDuplicateSlab, i, slab.ID)
+		}
+		seen[slab.ID] = struct{}{}
+	}
+	return nil
 }
 
 // ListObjects lists objects for the given account that were updated after the
@@ -310,8 +363,8 @@ func (m *SlabManager) ListObjects(ctx context.Context, account proto.Account, cu
 }
 
 // SharedObject retrieves the shared object with the given key for the given account.
-func (m *SlabManager) SharedObject(ctx context.Context, key types.Hash256) (SharedObject, error) {
-	return m.store.SharedObject(key)
+func (m *SlabManager) SharedObject(ctx context.Context, account proto.Account, key types.Hash256) (SharedObject, error) {
+	return m.store.SharedObject(account, key)
 }
 
 // EncryptionKey is a helper type for JSON marshalling of 32-byte encryption

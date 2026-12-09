@@ -187,6 +187,14 @@ type (
 		UpdateHostPrices(hostKey types.PublicKey, prices proto4.HostPrices) error
 		UpdateHostScan(hostKey types.PublicKey, hs proto4.HostSettings, loc geoip.Location, scanSucceeded bool, nextScan time.Time) error
 
+		// RecordFundingMiss/RecordFundingSuccess feed consecutive_funding_misses /
+		// last_successful_funding (2026-11-30, host-gates-funding-miss) -- same shape as
+		// the scan pair above, but sourced from real RHP4 funding traffic. Callers must
+		// only call RecordFundingMiss for a TRUE TRANSPORT FAILURE (host never answered
+		// at all); a host that answered and declined is a RecordFundingSuccess, not a miss.
+		RecordFundingMiss(hostKey types.PublicKey) error
+		RecordFundingSuccess(hostKey types.PublicKey) error
+
 		UsabilitySettings() (UsabilitySettings, error)
 		UpdateUsabilitySettings(us UsabilitySettings) error
 
@@ -305,6 +313,20 @@ func (hm *HostManager) UnblockHost(ctx context.Context, hk types.PublicKey) erro
 // ResetLostSectors resets the lost sectors count for the given host
 func (hm *HostManager) ResetLostSectors(ctx context.Context, hk types.PublicKey) error {
 	return hm.store.ResetLostSectors(hk)
+}
+
+// RecordFundingMiss increments the host's consecutive_funding_misses counter.
+// Callers must only call this for a true transport failure (the host never
+// answered at all) -- see the Store interface doc above.
+func (hm *HostManager) RecordFundingMiss(ctx context.Context, hk types.PublicKey) error {
+	return hm.store.RecordFundingMiss(hk)
+}
+
+// RecordFundingSuccess resets the host's consecutive_funding_misses counter to
+// zero and bumps last_successful_funding. Callers should call this whenever a
+// host answers a funding attempt at all, even if it declined the request.
+func (hm *HostManager) RecordFundingSuccess(ctx context.Context, hk types.PublicKey) error {
+	return hm.store.RecordFundingSuccess(hk)
 }
 
 // NewManager creates a new host manager.
@@ -488,6 +510,45 @@ func (m *HostManager) WithScannedHost(ctx context.Context, hk types.PublicKey, f
 		return fmt.Errorf("failed to scan host, %w", err)
 	} else if !host.IsGood() {
 		return fmt.Errorf("%w: blocked=%t, usable=%t", ErrBadHost, host.Blocked, host.Usability.Usable())
+	}
+
+	// try again
+	return fn(host)
+}
+
+// WithScannedHostForServicing is identical to WithScannedHost except it uses
+// IsGoodForServicing instead of IsGood -- a host that has stopped accepting
+// NEW contracts (e.g. because it's full) can still be used here, since this
+// is for servicing a contract the host already holds (fund, renew, pin,
+// prune), not forming a new one. See Host.IsGoodForServicing.
+// NOTE: It's important that the function passed to WithScannedHostForServicing
+// can be called twice.
+func (m *HostManager) WithScannedHostForServicing(ctx context.Context, hk types.PublicKey, fn func(h Host) error) error {
+	// fetch host
+	host, err := m.store.Host(hk)
+	if err != nil {
+		return fmt.Errorf("failed to get host, %w", err)
+	} else if !host.IsGoodForServicing() {
+		return fmt.Errorf("%w: blocked=%t, usableForServicing=%t", ErrBadHost, host.Blocked, host.Usability.UsableForServicing())
+	}
+
+	// optimistically call the function if the prices are still valid for a
+	// bit
+	const validPriceBufServicing = 5 * time.Minute
+	if host.Settings.Prices.ValidUntil.After(time.Now().Add(validPriceBufServicing)) {
+		if err := fn(host); err != nil && !errors.Is(err, proto4.ErrPricesExpired) {
+			return err
+		} else if err == nil {
+			return nil // 'fn' succeeded so we're done
+		}
+	}
+
+	// scan the host if the prices were outdated
+	host, err = m.ScanHost(ctx, hk)
+	if err != nil {
+		return fmt.Errorf("failed to scan host, %w", err)
+	} else if !host.IsGoodForServicing() {
+		return fmt.Errorf("%w: blocked=%t, usableForServicing=%t", ErrBadHost, host.Blocked, host.Usability.UsableForServicing())
 	}
 
 	// try again

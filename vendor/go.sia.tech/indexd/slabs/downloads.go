@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,15 @@ import (
 )
 
 var errNotEnoughShards = errors.New("not enough shards")
+
+// maxRepairRaceCandidates caps how many hosts a repair chunk races at once.
+// Sonnet packet "repair-cheapest-15" (2026-11-25): the operator wants repair
+// egress biased hard toward cheap hosts -- race only the 15 cheapest hosts
+// (by EgressPrice) that hold a good shard instead of the full set (typically
+// up to 30), cutting repair egress cost roughly in half. A few extra seconds
+// of race time is an accepted tradeoff; the repair failure rate must not
+// rise, hence the MinShards safety fallback in filterCheapestCandidates.
+const maxRepairRaceCandidates = 15
 
 // defaultRecoveryChunkSize is the default size of the segment-aligned byte
 // range requested from each host during recovery. It must be a multiple of
@@ -53,6 +63,13 @@ type slabRecovery struct {
 	rs       reedsolomon.Encoder
 	log      *zap.Logger
 
+	// egressPrices maps a candidate host's public key to its current
+	// EgressPrice, sourced from the MigrationState.Hosts the caller already
+	// fetched (packet "repair-cheapest-15", 2026-11-25) -- never a new host
+	// RPC. May be nil or missing entries for some hosts; recoverChunk treats
+	// an unpriced host as worst-case (types.MaxCurrency), never as free.
+	egressPrices map[types.PublicKey]types.Currency
+
 	// out holds the decrypted, reconstructed plaintext for every required
 	// shard index; all other indices are nil. Each chunk writes into the
 	// [off, off+len) window of every required shard.
@@ -73,8 +90,9 @@ type slabRecovery struct {
 // index holds the decrypted, reconstructed plaintext shard and all other
 // indices are nil. Any sectors a host reported lost during recovery are
 // returned in lost (populated even when an error is returned) so the caller can
-// persist them.
-func (m *Migrator) recoverShards(ctx context.Context, slab Slab, required []bool, log *zap.Logger) (shards [][]byte, lost []Shard, err error) {
+// persist them. egressPrices (may be nil) biases the per-chunk host race
+// toward the 15 cheapest candidates -- see maxRepairRaceCandidates.
+func (m *Migrator) recoverShards(ctx context.Context, slab Slab, required []bool, egressPrices map[types.PublicKey]types.Currency, log *zap.Logger) (shards [][]byte, lost []Shard, err error) {
 	if len(required) != len(slab.Sectors) {
 		panic(fmt.Sprintf("slab %s has %d sectors but %d required flags", slab.ID, len(slab.Sectors), len(required))) // developer error
 	}
@@ -94,13 +112,14 @@ func (m *Migrator) recoverShards(ctx context.Context, slab Slab, required []bool
 	}
 
 	r := &slabRecovery{
-		m:        m,
-		slab:     slab,
-		required: required,
-		rs:       rs,
-		log:      log,
-		out:      out,
-		excluded: make(map[types.PublicKey]struct{}),
+		m:            m,
+		slab:         slab,
+		required:     required,
+		rs:           rs,
+		log:          log,
+		egressPrices: egressPrices,
+		out:          out,
+		excluded:     make(map[types.PublicKey]struct{}),
 	}
 
 	// determine the segment-aligned chunk size
@@ -214,6 +233,12 @@ func (r *slabRecovery) recoverChunk(ctx context.Context, offset, length uint64) 
 		}
 	}
 	r.mu.Unlock()
+
+	// Sonnet packet "repair-cheapest-15" (2026-11-25): bias the race toward
+	// the cheapest hosts before handing candidates to PickReads. Never a new
+	// host RPC -- egressPrices comes from the MigrationState the caller
+	// already fetched.
+	candidates = filterCheapestCandidates(candidates, r.egressPrices, int(r.slab.MinShards), r.log)
 
 	// helper to download a chunk of a shard from a host
 	sema := make(chan struct{}, r.slab.MinShards)
@@ -407,4 +432,56 @@ func isErrLostSector(err error) bool {
 
 func isErrNotEnoughFunds(err error) bool {
 	return err != nil && strings.Contains(err.Error(), proto.ErrNotEnoughFunds.Error())
+}
+
+// filterCheapestCandidates biases a repair chunk's host race toward cheap
+// egress, per Sonnet packet "repair-cheapest-15" (2026-11-25): race only the
+// maxRepairRaceCandidates (15) cheapest hosts that hold a good shard, instead
+// of the full candidate set (typically up to 30). A host with no entry in
+// prices (nil map, or simply missing) is treated as types.MaxCurrency --
+// worst-case, sorted last -- never as free, so an unpriced host is never
+// wrongly preferred over a host with a real, known price.
+//
+// Safety (packet step 5): a repair must never fail solely because the cheap
+// subset was too small for this slab's own redundancy shape. If minShards
+// itself exceeds the race cap, capping to the cap would guarantee failure
+// even when the full candidate pool could succeed -- so in that one case the
+// full, unfiltered candidate set is returned untouched and nothing is logged
+// (there is no bias to report; every candidate is being raced anyway). The
+// same "no bias, nothing to log" rule applies whenever the candidate pool is
+// already at or under the cap.
+func filterCheapestCandidates(candidates []types.PublicKey, prices map[types.PublicKey]types.Currency, minShards int, log *zap.Logger) []types.PublicKey {
+	if len(candidates) <= maxRepairRaceCandidates {
+		return candidates
+	}
+	if minShards > maxRepairRaceCandidates {
+		log.Debug("repair_cheap_filter_skipped: minShards exceeds the cheap-race cap, racing full candidate set",
+			zap.Int("minShards", minShards),
+			zap.Int("maxCandidates", maxRepairRaceCandidates),
+			zap.Int("available", len(candidates)))
+		return candidates
+	}
+
+	priceOf := func(hk types.PublicKey) types.Currency {
+		if p, ok := prices[hk]; ok {
+			return p
+		}
+		return types.MaxCurrency
+	}
+
+	sorted := append([]types.PublicKey(nil), candidates...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return priceOf(sorted[i]).Cmp(priceOf(sorted[j])) < 0
+	})
+	cheapest := sorted[:maxRepairRaceCandidates]
+
+	log.Debug("repair_cheap_filter_applied",
+		zap.Int("available", len(sorted)),
+		zap.Int("selected", len(cheapest)),
+		zap.Stringer("selectedMinEgressPrice", priceOf(cheapest[0])),
+		zap.Stringer("selectedMedianEgressPrice", priceOf(cheapest[len(cheapest)/2])),
+		zap.Stringer("selectedMaxEgressPrice", priceOf(cheapest[len(cheapest)-1])),
+		zap.Stringer("availableMedianEgressPrice", priceOf(sorted[len(sorted)/2])),
+		zap.Stringer("availableMaxEgressPrice", priceOf(sorted[len(sorted)-1])))
+	return cheapest
 }
