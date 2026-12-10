@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -65,11 +66,20 @@ func configPath() string {
 		return filepath.Join(d, "sia-benchmark", "config.toml")
 	}
 	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
+	if err != nil || home == "" {
+		// systemd system units run without $HOME; fall back to the account
+		// database so a timer-driven run finds the same config as a shell.
+		u, uerr := userCurrent()
+		if uerr != nil || u.HomeDir == "" {
+			return ""
+		}
+		home = u.HomeDir
 	}
 	return filepath.Join(home, ".config", "sia-benchmark", "config.toml")
 }
+
+// userCurrent is os/user.Current, replaceable in tests.
+var userCurrent = user.Current
 
 // readProfiles parses the small subset of TOML the benchmark config uses:
 // [profiles.<name>] sections with indexer and app_key string values.

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"os/user"
 	"sync"
 	"testing"
 	"time"
@@ -66,5 +67,21 @@ func TestEmptyListsAreArrays(t *testing.T) {
 		if _, ok := m[k].([]any); !ok {
 			t.Errorf("%s = %v, want []", k, m[k])
 		}
+	}
+}
+
+func TestConfigPathWithoutHome(t *testing.T) {
+	t.Setenv("SIA_BENCHMARK_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", "")
+	old := userCurrent
+	defer func() { userCurrent = old }()
+	userCurrent = func() (*user.User, error) { return &user.User{HomeDir: "/srv/probe"}, nil }
+	if got, want := configPath(), "/srv/probe/.config/sia-benchmark/config.toml"; got != want {
+		t.Fatalf("configPath() = %q, want %q", got, want)
+	}
+	t.Setenv("HOME", "/home/x")
+	if got, want := configPath(), "/home/x/.config/sia-benchmark/config.toml"; got != want {
+		t.Fatalf("configPath() with HOME = %q, want %q", got, want)
 	}
 }
