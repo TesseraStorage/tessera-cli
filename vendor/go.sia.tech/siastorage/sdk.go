@@ -102,6 +102,12 @@ type (
 		length            uint64
 		onProgress        func(ShardProgress)
 		onFailure         func(ShardFailure)
+		// skipFailedSlabs makes a download zero-fill a slab that cannot reach
+		// its minimum shard count and keep reading, instead of aborting the
+		// whole download. Off by default: a normal client download fails.
+		skipFailedSlabs bool
+		// onSlabFailure is called once per slab skipped under skipFailedSlabs.
+		onSlabFailure func(slabIndex int, err error)
 	}
 
 	// A ShardProgress reports the result of a successfully completed
@@ -127,10 +133,12 @@ type (
 
 	// A ShardFailure reports one failed shard read, classified by cause.
 	ShardFailure struct {
-		HostKey   types.PublicKey
-		SlabIndex int
-		Kind      ShardFailureKind
-		Err       error
+		HostKey    types.PublicKey
+		SlabIndex  int
+		ShardIndex int
+		Kind       ShardFailureKind
+		Err        error
+		Elapsed    time.Duration
 	}
 
 	// An UploadOption configures the upload behavior
@@ -393,10 +401,12 @@ func (s *SDK) downloadSlab(ctx context.Context, hc hostClient, slab slabs.SlabSl
 				// read that actually broke the slab, not just the ones
 				// that happened to have a spare host left over.
 				onFailure(ShardFailure{
-					HostKey:   res.hostKey,
-					SlabIndex: slabIndex,
-					Kind:      classifyReadErr(res.err),
-					Err:       res.err,
+					HostKey:    res.hostKey,
+					SlabIndex:  slabIndex,
+					ShardIndex: res.index,
+					Kind:       classifyReadErr(res.err),
+					Err:        res.err,
+					Elapsed:    res.elapsed,
 				})
 			}
 			if outstanding+len(slabHosts) < rem {
@@ -936,6 +946,8 @@ type chunkDownloader struct {
 	hostTimeout time.Duration
 	onProgress  func(ShardProgress)
 	onFailure   func(ShardFailure)
+	skipSlabs   bool
+	onSlabFail  func(slabIndex int, err error)
 	bufs        *chunkBufPool
 	chunks      *chunkIter
 
@@ -993,6 +1005,8 @@ func newChunkDownloader(ctx context.Context, cancel context.CancelCauseFunc, s *
 		hostTimeout: do.hostTimeout,
 		onProgress:  do.onProgress,
 		onFailure:   do.onFailure,
+		skipSlabs:   do.skipFailedSlabs,
+		onSlabFail:  do.onSlabFailure,
 		bufs:        newChunkBufPool(),
 		chunks:      newChunkIter(ss, do.offset, do.length),
 		popped:      newChangeCounter(0),
@@ -1045,9 +1059,17 @@ func (c *chunkDownloader) run() {
 func (c *chunkDownloader) deliverChunk(index int, chunk chunkSlab, release func()) {
 	data, err := c.recoverAndDecrypt(index, chunk)
 	if err != nil {
-		// surface the error promptly via the cause instead of
-		// waiting behind slower in-order chunks; first cause wins.
-		c.cancel(err)
+		if c.skipSlabs {
+			if c.onSlabFail != nil {
+				c.onSlabFail(chunk.slabIdx, err)
+			}
+			data = c.bufs.get(int(chunk.slab.Length))
+			err = nil
+		} else {
+			// surface the error promptly via the cause instead of
+			// waiting behind slower in-order chunks; first cause wins.
+			c.cancel(err)
+		}
 	}
 	select {
 	case c.results <- chunkResult{index: index, data: data, err: err, release: release}:
@@ -1319,6 +1341,20 @@ func WithDownloadProgress(fn func(ShardProgress)) DownloadOption {
 // fires for every failure, including the one that finally exhausts a slab's
 // candidate hosts. Callers should keep the callback short or hand off work
 // to a goroutine. The callback may be called concurrently.
+// WithDownloadSkipFailedSlabs keeps a download going when a slab cannot
+// reach its minimum shard count: the slab's bytes are zero-filled and
+// [WithDownloadSlabFailure] reports the slab index. Without it the download
+// aborts on the first such slab, which is the client behaviour.
+func WithDownloadSkipFailedSlabs() DownloadOption {
+	return func(do *downloadOption) { do.skipFailedSlabs = true }
+}
+
+// WithDownloadSlabFailure reports each slab skipped under
+// [WithDownloadSkipFailedSlabs]. No-op when that option is not set.
+func WithDownloadSlabFailure(fn func(slabIndex int, err error)) DownloadOption {
+	return func(do *downloadOption) { do.onSlabFailure = fn }
+}
+
 func WithDownloadShardFailures(fn func(ShardFailure)) DownloadOption {
 	return func(do *downloadOption) {
 		do.onFailure = fn

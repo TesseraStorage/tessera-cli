@@ -53,6 +53,13 @@ type (
 	Primary interface {
 		MigrationBatch(ctx context.Context, cursor int64, limit int) (MigrationBatch, error)
 		ApplyMigrationResults(ctx context.Context, results []MigrationResult) error
+		// ReportRepairEvents forwards priced repair RPCs (ReadSector/WriteSector)
+		// performed by this remote to the primary, so they land in the same
+		// repair-cost sink a local migration would write to (Sonnet packet
+		// "indexd-repair-extraction", 2026-11-20). Optional: a primary with no
+		// repair-cost recorder armed accepts and no-ops, it never errors just
+		// because metering isn't configured.
+		ReportRepairEvents(ctx context.Context, events []RepairEvent) error
 	}
 
 	// A RemoteMigrator helps a primary node migrate unhealthy slabs without
@@ -65,6 +72,17 @@ type (
 
 		workers  int
 		interval time.Duration
+
+		// hostWrapper optionally decorates the HostClient Run builds, mirroring
+		// slabs.WithMigratorHostWrapper's role for the local migration loop.
+		// The caller (cmd/indexd/main.go's remoteCmd) uses it to attach a
+		// repairmeter.WithRepairRecorder wrapper backed by repairBuf, without
+		// this package importing repairmeter (which would cycle back here).
+		hostWrapper func(HostClient) HostClient
+		// repairBuf, if set, is drained after each pass and reported to the
+		// primary via ReportRepairEvents. nil means no repair-cost metering on
+		// this remote (e.g. the caller didn't wire a recorder into hostWrapper).
+		repairBuf *RepairEventBuffer
 
 		log *zap.Logger
 	}
@@ -92,6 +110,31 @@ func WithRemoteInterval(d time.Duration) RemoteMigratorOption {
 			panic("remote interval must be positive") // developer error
 		}
 		rm.interval = d
+	}
+}
+
+// WithRemoteHostWrapper decorates the HostClient a RemoteMigrator builds in
+// Run, mirroring WithMigratorHostWrapper's role for the local migration
+// loop. The primary use (Sonnet packet "indexd-repair-extraction",
+// 2026-11-20) is attaching a repairmeter.WithRepairRecorder wrapper backed by
+// a RepairEventBuffer passed to WithRemoteRepairBuffer, so remote-performed
+// ReadSector/WriteSector RPCs are priced like local ones -- this package
+// cannot import repairmeter itself (repairmeter already imports slabs), so
+// the wrapping is supplied by the caller instead.
+func WithRemoteHostWrapper(fn func(HostClient) HostClient) RemoteMigratorOption {
+	return func(rm *RemoteMigrator) {
+		rm.hostWrapper = fn
+	}
+}
+
+// WithRemoteRepairBuffer tells a RemoteMigrator to drain buf after every
+// pass and report the collected events to the primary via
+// ReportRepairEvents. buf should be the same RepairEventBuffer instance
+// passed into the wrapper supplied to WithRemoteHostWrapper -- this option
+// only controls draining/reporting it, not recording into it.
+func WithRemoteRepairBuffer(buf *RepairEventBuffer) RemoteMigratorOption {
+	return func(rm *RemoteMigrator) {
+		rm.repairBuf = buf
 	}
 }
 
@@ -126,9 +169,15 @@ func NewRemoteMigrator(primary Primary, migrationAccountKey types.PrivateKey, lo
 // claim duration with nothing to show.
 func (rm *RemoteMigrator) Run(ctx context.Context) {
 	store := newCachedHostStore()
-	hostClient := client.New(client.NewProvider(store), rm.log.Named("client"))
-	defer hostClient.Close()
-	migrator := NewMigrator(hostClient, rm.migrationAccountKey, rm.log)
+	var hc HostClient = client.New(client.NewProvider(store), rm.log.Named("client"))
+	if rm.hostWrapper != nil {
+		hc = rm.hostWrapper(hc)
+	}
+	type closer interface{ Close() error }
+	if c, ok := hc.(closer); ok {
+		defer c.Close()
+	}
+	migrator := NewMigrator(hc, rm.migrationAccountKey, rm.log)
 
 	failedPasses := 0
 	for {
@@ -139,6 +188,10 @@ func (rm *RemoteMigrator) Run(ctx context.Context) {
 			}
 			rm.log.Error("migration pass failed", zap.Error(err))
 		}
+		// report any repair-cost events this pass produced, whether or not the
+		// pass itself errored -- RPCs already performed already cost money and
+		// must not be dropped just because a later step in the pass failed.
+		rm.reportRepairEvents(ctx)
 		// a pass makes progress only when at least one migrated sector was
 		// durably persisted by the primary. migrated only counts successfully
 		// reported sectors, so a late report failure neither masks earlier
@@ -209,9 +262,13 @@ func (rm *RemoteMigrator) runPass(ctx context.Context, store *cachedHostStore, m
 	for range rm.workers {
 		wg.Go(func() {
 			for job := range slabCh {
-				if res, attempted := migrator.MigrateSlab(passCtx, job.slab, job.state); attempted {
-					resultCh <- res
-				}
+				res, _ := migrator.MigrateSlab(passCtx, job.slab, job.state)
+				// Always report, including a pass that attempted nothing.
+				// The batch fetch already claimed the slab for an hour;
+				// a Recovered=false result is what makes the primary drop
+				// that claim. Dropping the result on the floor leaves the
+				// slab unrepairable until the claim expires.
+				resultCh <- res
 			}
 		})
 	}
@@ -363,6 +420,33 @@ func (rm *RemoteMigrator) reportResults(results []MigrationResult) error {
 	ctx, cancel := context.WithTimeout(context.Background(), resultReportTimeout)
 	defer cancel()
 	return rm.primary.ApplyMigrationResults(ctx, results)
+}
+
+// reportRepairEvents drains rm.repairBuf (if set) and reports the collected
+// events to the primary. A reporting failure is logged, not returned: unlike
+// migration results (which represent durable state that must not be lost),
+// a dropped repair-cost event only means the repair's cost goes unmetered
+// for that one RPC -- the same trade-off repairmeter.RepairRecorder's own
+// "must not block" contract already makes for a full in-process channel.
+// Runs on its own timeout/context for the same reason reportResults does: a
+// shutdown mid-report shouldn't abort a report of RPCs that already ran and
+// already cost money.
+func (rm *RemoteMigrator) reportRepairEvents(ctx context.Context) {
+	if rm.repairBuf == nil {
+		return
+	}
+	events := rm.repairBuf.Drain()
+	if len(events) == 0 {
+		return
+	}
+	reportCtx, cancel := context.WithTimeout(context.Background(), resultReportTimeout)
+	defer cancel()
+	if err := rm.primary.ReportRepairEvents(reportCtx, events); err != nil {
+		if ctx.Err() == nil {
+			rm.log.Warn("failed to report repair events to primary, cost data for this batch is lost",
+				zap.Int("events", len(events)), zap.Error(err))
+		}
+	}
 }
 
 // cachedHostStore is the client.Store a RemoteMigrator backs its RHP client

@@ -105,6 +105,15 @@ type (
 		Good     bool             `json:"good"`
 		State    ContractState    `json:"state"`
 		Spending ContractSpending `json:"spending"`
+
+		// AppendReady is the persisted result of the most recent
+		// GoodForAppend evaluation (contract maintenance's
+		// performContractFormation pass). It exists so later work can
+		// distinguish "actually appendable right now" from merely "not
+		// flagged bad" (Good=true) without recomputing the live
+		// allowance/collateral check. Fail-closed: defaults to false
+		// until a maintenance pass has evaluated this contract.
+		AppendReady bool `json:"appendReady"`
 	}
 )
 

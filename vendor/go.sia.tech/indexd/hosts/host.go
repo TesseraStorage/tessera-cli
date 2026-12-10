@@ -144,6 +144,8 @@ type (
 		AccountFunding         types.Currency      `json:"accountFunding"`
 		TotalSpent             types.Currency      `json:"totalSpent"`
 		StuckSince             time.Time           `json:"stuckSince,omitempty"`
+		R1                     *int                `json:"r1,omitempty"`
+		R2                     *int                `json:"r2,omitempty"`
 	}
 )
 
@@ -163,6 +165,8 @@ type (
 		Latitude      float64            `json:"latitude"`
 		Longitude     float64            `json:"longitude"`
 		GoodForUpload bool               `json:"goodForUpload"`
+		R1            *int               `json:"r1,omitempty"`
+		R2            *int               `json:"r2,omitempty"`
 	}
 
 	// StuckHost contains the public key of a stuck host and the time it
@@ -242,6 +246,13 @@ func (h *Host) IsGood() bool {
 	return h.Usability.Usable() && !h.Blocked
 }
 
+// IsGoodForServicing returns true if the host is good enough to service an
+// EXISTING contract (fund, renew, pin, prune) even if it has stopped
+// accepting brand new contracts. See Usability.UsableForServicing.
+func (h *Host) IsGoodForServicing() bool {
+	return h.Usability.UsableForServicing() && !h.Blocked
+}
+
 // GoodForUpload returns true if the host is good and can receive new sectors.
 // It mirrors the host-level checks of the store's good_for_upload predicate
 // except for the check on whether the host has a contract with capacity > size.
@@ -292,6 +303,25 @@ func (u Usability) Usable() bool {
 	return u == GoodUsability
 }
 
+// UsableForServicing returns true if all checks passed EXCEPT
+// AcceptingContracts. It's used for operations that act on a contract the
+// host ALREADY has (funding an existing account, renewing, pinning more
+// data to existing capacity, pruning) rather than forming a new one.
+//
+// TESSERA FORK (2026-11-27) -- Sonnet packet "nonrevisable-host-handed-out" /
+// FINDINGS-fundability-predicates-audit-2026-11-27.md: Usable() bundles
+// AcceptingContracts (the host's advertised willingness to take BRAND NEW
+// business, e.g. false because it's full) into the same gate used for
+// servicing data the host already holds. A host can legitimately be full
+// (not accepting new contracts) while still needing continued funding,
+// renewal, pinning, or pruning of what it already has -- those four
+// operations should not be denied just because the host stopped taking new
+// customers. Only contract FORMATION should require AcceptingContracts.
+func (u Usability) UsableForServicing() bool {
+	u.AcceptingContracts = true // normalize the one field this check ignores
+	return u == GoodUsability
+}
+
 // FailedChecks returns a string representing all failed Usability checks.
 func (u Usability) FailedChecks() []string {
 	var reasons []string
@@ -338,4 +368,69 @@ func (u Usability) FailedChecks() []string {
 		reasons = append(reasons, "FreeSectorPrice")
 	}
 	return reasons
+}
+
+// priceReasons are the usability failures that are about the DEAL rather than
+// the data: the host is reachable and everything it holds is intact, but its
+// terms are no longer good enough to keep signing -- price, collateral,
+// contract duration, a stale price table, or simply not accepting new
+// contracts.
+//
+// A price failure already makes the host unusable for NEW work through the
+// live usability check, which is re-evaluated on every query, so it needs no
+// persistent block and heals by itself when the price comes back down. It must
+// NOT mark contracts bad or order a migration: repair rebuilds the affected
+// shard from OTHER hosts, so migrating off a merely-expensive host pays ~10
+// reads and a write without ever reading the host being migrated off.
+//
+// Everything NOT in this map is treated as a health failure, deliberately:
+// a manual block (admin PUT /hosts/blocklist) carries operator-chosen reason
+// strings that this code cannot classify, and an operator blocking a host
+// means "do not rely on this host", so it must still mark its data bad.
+var priceReasons = map[string]bool{
+	"EgressPrice":         true,
+	"IngressPrice":        true,
+	"StoragePrice":        true,
+	"FreeSectorPrice":     true,
+	"ContractPrice":       true,
+	"Collateral":          true,
+	"MaxCollateral":       true,
+	"MaxContractDuration": true,
+	"AcceptingContracts":  true,
+	"PriceValidity":       true,
+}
+
+// IsPriceReason reports whether a blocklist reason is about the host's terms
+// rather than its ability to serve data right now.
+func IsPriceReason(reason string) bool { return priceReasons[reason] }
+
+// IsHealthReason reports whether a blocklist reason means the host cannot serve
+// data right now. Anything this code does not recognize as a price reason is
+// treated as a health failure -- see priceReasons.
+func IsHealthReason(reason string) bool { return !IsPriceReason(reason) }
+
+// HasHealthFailure reports whether any of the given blocklist reasons is a
+// health failure.
+func HasHealthFailure(reasons []string) bool {
+	for _, r := range reasons {
+		if IsHealthReason(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasOnlyPriceFailures reports whether the reasons are non-empty and every one
+// of them is a price reason. Only then may a block skip marking contracts bad
+// and orphaning unpinned sectors.
+func HasOnlyPriceFailures(reasons []string) bool {
+	if len(reasons) == 0 {
+		return false
+	}
+	for _, r := range reasons {
+		if !IsPriceReason(r) {
+			return false
+		}
+	}
+	return true
 }

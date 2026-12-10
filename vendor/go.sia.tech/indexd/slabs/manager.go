@@ -48,6 +48,12 @@ type (
 		store    Store
 		verifier *SectorVerifier
 
+		// primaryHosts arms the repair-family filter (Sonnet packet
+		// "repair-stays-in-the-family", 2026-11-10). Nil (default) leaves
+		// candidate selection unfiltered; once set, failures FAIL CLOSED,
+		// never open -- see WithPrimaryHostProvider.
+		primaryHosts func(ctx context.Context) (map[types.PublicKey]bool, error)
+
 		tg  *threadgroup.ThreadGroup
 		log *zap.Logger
 	}
@@ -118,8 +124,20 @@ type (
 		MarkFailingSectorsLost(hostKey types.PublicKey, maxFailedIntegrityChecks uint) error
 		MarkSectorsLost(hostKey types.PublicKey, roots []types.Hash256) error
 		MarkSlabRepaired(slabID SlabID, success bool) error
+		// RecordFailedSlabRecovery records a failed recovery and reports
+		// whether the slab is now marked unrecoverable (below MinShards for
+		// RecoveryWindow). Ported from upstream 2026-12-09.
+		RecordFailedSlabRecovery(slabID SlabID, reason string) (bool, error)
+		// ReleaseSlabRepairClaim drops the hour-long claim UnhealthySlabs
+		// takes when it hands a slab out, so a pass that did not recover
+		// the slab can be retried on the next trigger.
+		ReleaseSlabRepairClaim(slabID SlabID) error
 		MigrateSector(root types.Hash256, hostKey types.PublicKey) (bool, error)
 		RecordSlabMigrated(slabID SlabID) error
+		// RefreshFundableSetCeilingFlagForSlab re-derives the fundable-set
+		// safety-ceiling flag for slabID's owning account(s). Packet
+		// "fundable-set ceiling is a CPU storm" (2026-11-10).
+		RefreshFundableSetCeilingFlagForSlab(slabID SlabID) error
 		PinSlabs(account proto.Account, nextIntegrityCheck time.Time, toPin ...SlabPinParams) ([]SlabID, error)
 		UnpinSlab(proto.Account, SlabID) error
 		RecordIntegrityCheck(success bool, nextCheck time.Time, hostKey types.PublicKey, roots []types.Hash256) error
@@ -136,12 +154,28 @@ type (
 		// Object methods
 		Object(account proto.Account, key types.Hash256) (SealedObject, error)
 		DeleteObject(account proto.Account, objectKey types.Hash256) error
+		PurgeAccountFiles(account proto.Account) (AccountPurge, error)
+		PurgeAccountFilesUserInitiated(account proto.Account) (AccountPurge, error)
 		PinObject(account proto.Account, obj PinObjectRequest) error
 		ListObjects(account proto.Account, cursor Cursor, limit int) ([]ObjectEvent, error)
-		SharedObject(key types.Hash256) (SharedObject, error)
+		SharedObject(account proto.Account, key types.Hash256) (SharedObject, error)
 
 		ObjectsForSlab(slabID SlabID) ([]SlabObject, error)
 		SectorStats() (SectorsStats, error)
+
+		// SlabAccounts returns the owning account id(s) for each of the
+		// given slabs, from account_slabs. A slab absent from the result
+		// has no owning account recorded. Sonnet packet
+		// "repair-stays-in-the-family" (2026-11-10).
+		SlabAccounts(slabIDs []SlabID) (map[SlabID][]int64, error)
+		// AccountFamilyHosts returns each account's "family" -- the UNION
+		// of its seeded fundable-host set (account_fundable_hosts) and its
+		// holding set (account_slabs -> slab_sectors -> sectors.host_id),
+		// as host public keys. Same derivation as the per-account
+		// fundable-hosts funding gate (persist/postgres/funding.go) --
+		// reused, not reinvented. Sonnet packet
+		// "repair-stays-in-the-family" (2026-11-10).
+		AccountFamilyHosts(accountIDs []int64) (map[int64]map[types.PublicKey]bool, error)
 	}
 
 	// AlertsManager defines an interface to register alerts.
@@ -238,6 +272,34 @@ func WithMigratorHostWrapper(wrap func(HostClient) HostClient) Option {
 func WithMigratorOption(opt MigratorOption) Option {
 	return func(m *SlabManager) {
 		opt(m.migrator)
+	}
+}
+
+// WithPrimaryHostProvider arms the repair-family filter (Sonnet packet
+// "repair-stays-in-the-family", 2026-11-10): fn must return the set of
+// Primary-tier, non-sidelined host public keys (dataplane's writable_pairs
+// view WHERE tier='primary', minus host_sideline), fetched against the
+// TESSERA_FLEET_DSN pool -- the same notion of Primary the S hostfilter
+// allowlist uses.
+//
+// When unset (nil, the default), fetchMigrationState leaves
+// MigrationState.FamilyFilterEnabled false and candidate selection in
+// sectorsToMigrate is byte-for-byte the pre-packet behavior -- this is what
+// every pre-existing test exercises and what a deployment with no fleet DB
+// connectivity gets. The filter is opt-in infrastructure, but once armed it
+// FAILS CLOSED, never open: if fn (or either of the two Store lookups
+// fetchMigrationState pairs it with) returns an error, fetchMigrationState
+// logs it and degrades that piece of data to EMPTY rather than disarming
+// the filter -- an empty Primary set or empty family drives candidate
+// selection to zero for the affected slabs (repair_family_short: migrate
+// nothing this batch, retried next pass) rather than falling back to the
+// old unfiltered global host list during an outage. This is the same
+// per-slab hard floor the "family is short" case already enforces inside
+// sectorsToMigrate, just triggered by infrastructure failure instead of a
+// genuinely small family (see sectorsToMigrate / repair_family_short).
+func WithPrimaryHostProvider(fn func(ctx context.Context) (map[types.PublicKey]bool, error)) Option {
+	return func(m *SlabManager) {
+		m.primaryHosts = fn
 	}
 }
 
@@ -524,18 +586,22 @@ func (m *SlabManager) performSlabMigrations(ctx context.Context) error {
 
 			// update the state for every batch
 			stateStart := time.Now()
-			state, err := m.fetchMigrationState()
+			state, err := m.fetchMigrationState(ctx, batch)
 			if err != nil {
+				m.releaseRepairClaims(batch, log)
 				producerErrCh <- err
 				return
 			}
 			log.Debug("fetched migration state", zap.Duration("elapsed", time.Since(stateStart)))
 
-			for _, id := range batch {
+			for i, id := range batch {
 				select {
 				case slabCh <- migrationJob{id: id, state: state}:
 				case <-ctx.Done():
 					log.Debug("migration interrupted by context cancellation")
+					// ids already queued will release themselves if their
+					// attempt does not recover. The rest are still claimed.
+					m.releaseRepairClaims(batch[i:], log)
 					return
 				}
 			}

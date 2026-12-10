@@ -22,6 +22,13 @@ const (
 
 	// maxSlabVersion is the maximum slab version supported by the indexer
 	maxSlabVersion = 1
+
+	// RecoveryWindow is how long a slab may sit below MinShards of stored
+	// sectors while failing to recover before it is marked unrecoverable and
+	// skipped by repair. Ported from upstream (2026-12-09): our fork never had
+	// a give-up path, so a slab that could not be reconstructed was retried
+	// forever -- the only brake was the 1h claim floor in UnhealthySlabs.
+	RecoveryWindow = 30 * 24 * time.Hour
 )
 
 var (
