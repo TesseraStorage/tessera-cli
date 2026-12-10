@@ -132,7 +132,7 @@ build/
 | `audit [path] [--verify] [--limit <n>]` | Check the redundancy each object was stored with; `--verify` also downloads each object (without saving it) and compares its SHA-256 with the hash stored at upload |
 | `usage [--by-folder] [--cost] [--json]` | Storage usage; with billing credentials a billing section (logical, stored and network size, downloads, balance, days left). Trashed files are counted under `(trash)` |
 | `index [--rebuild] [--json]` | Show or rebuild the local file index (a cache of your file list) |
-| `config [--json]` | Show or change settings (`--trash-retention <days>`: negative turns the trash off; any other value keeps it on, with no automatic expiry; `--update-check on\|off`, `--billing-url <url>`). `--version-retention` and `--default-jobs` (1 to 64) are accepted but only affect folder sync, which is not available yet |
+| `config [--json]` | Show or change settings (`--trash-retention <days>`: negative turns the trash off; any other value keeps it on, with no automatic expiry; `--update-check on\|off`, `--host-hints on\|off`, `--billing-url <url>`). `--json` includes `host_hints` (saved) and `host_hints_effective` (after `TESSERA_HOST_HINTS`). `--version-retention` and `--default-jobs` (1 to 64) are accepted but only affect folder sync, which is not available yet |
 | `help` | Show help |
 
 Add `--json` to `list`, `status`, `find`, `usage`, `config`, `index`,
@@ -319,6 +319,13 @@ speed and ETA). When stderr is not a
 terminal it prints a plain line every 10 s; `--json` and `--quiet` (or
 `TESSERA_QUIET=1`) turn it off. stdout stays clean for scripts.
 
+**Host hints.** Uploads and downloads use the host hints the Tessera indexer
+publishes with its host list (on by default). Hosts that failed recently are
+still avoided first, and hosts without a hint are chosen by measured
+throughput, as before. `tessera config --host-hints off` uses the SDK's stock
+host choice instead; `TESSERA_HOST_HINTS=on|off` overrides the saved setting
+for one command. Nothing else changes: the same requests are sent either way.
+
 **Network hiccups and errors.** Read-only requests (GET/HEAD) retry up to 3
 times on a dropped connection (a bare `EOF`, a reset, a TLS handshake timeout)
 before failing, so a flaky sandbox link does not break `status`, `account` or
@@ -437,7 +444,8 @@ Set `TESSERA_HOME` to use a different directory (useful for several accounts).
   "phrase_salt": "...",
   "version_retention": 0,          // folder sync only (not available yet)
   "trash_retention_days": 0,       // negative = trash off; otherwise on, no automatic expiry
-  "default_jobs": 0                // folder sync only (not available yet), 1 to 64
+  "default_jobs": 0,               // folder sync only (not available yet), 1 to 64
+  "host_hints_disabled": false     // true = tessera config --host-hints off
 }
 ```
 
@@ -448,6 +456,7 @@ one-time `signup` print), and the file must never be committed or shared.
 ```bash
 tessera config --trash-retention -1   # turn the trash off (delete is immediate)
 tessera config --update-check off
+tessera config --host-hints off       # stock host choice for uploads and downloads
 tessera config --billing-url https://tessera.storage/api/v1
 ```
 

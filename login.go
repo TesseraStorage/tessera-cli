@@ -25,6 +25,8 @@ import (
 	"go.sia.tech/indexd/slabs"
 	siastorage "go.sia.tech/siastorage"
 	"golang.org/x/term"
+
+	"github.com/TesseraStorage/tessera-cli/internal/hosthints"
 )
 
 // connectSDK builds an SDK instance from the saved config.
@@ -47,7 +49,7 @@ func connectSDK(ctx context.Context, cfg *Config) (*siastorage.SDK, func(), erro
 		ServiceURL:  cfg.IndexerURL,
 	})
 
-	sdk, err := builder.SDK(appKey)
+	sdk, err := builder.SDK(appKey, hosthints.Options(hosthints.Enabled(cfg.HostHintsDisabled, os.Getenv))...)
 	if err != nil {
 		if looksLikeAuthError(err) {
 			return nil, nil, explainAuthFailure(cfg, err)
