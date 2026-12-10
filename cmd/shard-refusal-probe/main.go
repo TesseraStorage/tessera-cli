@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"go.sia.tech/core/types"
+	client "go.sia.tech/indexd/client/v2"
 	"go.sia.tech/siastorage"
 )
 
@@ -289,7 +290,13 @@ func main() {
 		Description: "funding controller shard-refusal probe",
 		ServiceURL:  prof.Indexer,
 	})
-	sdk, err := builder.SDK(appKey)
+	sdk, err := builder.SDK(appKey, siastorage.WithHostClient(func(hc siastorage.HostClient) siastorage.HostClient {
+		if c, ok := hc.(*client.Client); ok {
+			p := c.Provider()
+			p.Q1, p.Q2 = true, true
+		}
+		return hc
+	}))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "connect: %v\n", err)
 		os.Exit(1)
@@ -317,7 +324,7 @@ func main() {
 		perSlab       = make(map[int]int)
 		perSlabFunds  = make(map[int]map[string]struct{})
 		fundSeen      = make(map[string]struct{})
-		failedSlabs   []int
+		failedSlabs   = []int{}
 		failedSeen    = make(map[int]struct{})
 		distinctHosts = make(map[string]struct{})
 		shardsOK      int
@@ -427,7 +434,7 @@ func main() {
 
 	attempted := shardsOK + len(events)
 	totalSlabs := len(slabsList)
-	var reasons []string
+	reasons := []string{}
 	if aborted {
 		reasons = append(reasons, "aborted")
 	}
