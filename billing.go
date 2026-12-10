@@ -31,6 +31,17 @@ var errNoBillingCredentials = errors.New("no billing credentials — run 'tesser
 // cleared the dead session from the config.
 var errSessionExpired = errors.New("session expired — run `tessera login --code <code>` from /account, or `tessera login \"<12-word phrase>\"`")
 
+// freshLoginCode is the moneyd 403 for a sensitive call (dashboard link,
+// connect code, API keys, recovery credential, email change, purge-data,
+// account delete) made with a session cookie older than ten minutes. API-key
+// (bearer) calls are exempt, so do retries those calls with the stored agent
+// key; without one the user has to sign in again.
+const freshLoginCode = "fresh_login_required"
+
+// freshLoginMessage is shown when a sensitive call needs a recent sign-in and
+// no API key is stored to make it with instead.
+const freshLoginMessage = "Sign in again to continue: this action needs a sign-in from the last 10 minutes. Run 'tessera login --email <your email>', open the new link, then run the command again."
+
 // billingError is a typed error from the moneyd billing API. moneyd returns
 // most errors nested ({"detail":{"error":"code", …}}) and a few flat
 // ({"error":"code", …}); Code is parsed from either shape and Extra preserves
@@ -42,6 +53,9 @@ type billingError struct {
 }
 
 func (e *billingError) Error() string {
+	if e.Code == freshLoginCode {
+		return freshLoginMessage
+	}
 	if e.Code == "" {
 		return fmt.Sprintf("billing API error (HTTP %d)", e.Status)
 	}
@@ -270,17 +284,22 @@ func (b *httpBilling) do(req *http.Request, mode authMode, sessionOverride strin
 		}
 	}
 
-	resp, err := b.client.Do(req)
+	resp, data, err := b.send(req)
 	if err != nil {
-		if off := explainOffline(err); off != err {
-			return nil, nil, off
-		}
-		return nil, nil, fmt.Errorf("billing API request failed: %w", err)
+		return nil, nil, err
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, billingErrorBodyLimit))
-	if err != nil {
-		return nil, nil, fmt.Errorf("read billing API response: %w", err)
+	if cookieUsed && mode == authAuto && b.agentKey != "" && resp.StatusCode == http.StatusForbidden &&
+		parseBillingError(resp.StatusCode, data).Code == freshLoginCode {
+		// The session is live but too old for this call. moneyd resolves a
+		// live cookie before a bearer key, so retry with the key alone.
+		retry, rerr := bearerRetry(req, b.agentKey)
+		if rerr != nil {
+			return resp, data, parseBillingError(resp.StatusCode, data)
+		}
+		cookieUsed = false
+		if resp, data, err = b.send(retry); err != nil {
+			return nil, nil, err
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if cookieUsed && resp.StatusCode == http.StatusUnauthorized {
@@ -292,6 +311,43 @@ func (b *httpBilling) do(req *http.Request, mode authMode, sessionOverride strin
 			return resp, data, errSessionExpired
 		}
 		return resp, data, parseBillingError(resp.StatusCode, data)
+	}
+	return resp, data, nil
+}
+
+// bearerRetry copies req with the session cookie and Origin removed and the
+// agent key attached as a bearer token. The body is rebuilt via GetBody.
+func bearerRetry(req *http.Request, agentKey string) (*http.Request, error) {
+	retry := req.Clone(req.Context())
+	retry.Header.Del("Cookie")
+	retry.Header.Del("Origin")
+	retry.Header.Set("Authorization", "Bearer "+agentKey)
+	if req.Body != nil && req.Body != http.NoBody {
+		if req.GetBody == nil {
+			return nil, errors.New("request body cannot be replayed")
+		}
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		retry.Body = body
+	}
+	return retry, nil
+}
+
+// send performs one HTTP round trip and reads the (bounded) response body.
+func (b *httpBilling) send(req *http.Request) (*http.Response, []byte, error) {
+	resp, err := b.client.Do(req)
+	if err != nil {
+		if off := explainOffline(err); off != err {
+			return nil, nil, off
+		}
+		return nil, nil, fmt.Errorf("billing API request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, billingErrorBodyLimit))
+	if err != nil {
+		return nil, nil, fmt.Errorf("read billing API response: %w", err)
 	}
 	return resp, data, nil
 }
