@@ -15,7 +15,7 @@ func systemMemory() uint64 {
 		names = []string{"hw.memsize"}
 	case "netbsd", "openbsd":
 		names = []string{"hw.physmem64", "hw.physmem"}
-	default: // DragonFly and FreeBSD
+	default:
 		names = []string{"hw.physmem", "hw.realmem"}
 	}
 	for _, name := range names {

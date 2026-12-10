@@ -3,6 +3,7 @@ package slabs
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -10,27 +11,19 @@ import (
 	"go.uber.org/zap"
 )
 
-// Shard represents a sector present on a host.
 type Shard struct {
 	Root    types.Hash256   `json:"root"`
 	HostKey types.PublicKey `json:"hostKey"`
 }
 
-// uploadShards uploads the shards to the given hosts. If any shards were migrated,
-// no error is returned. The given shards must not be nil and
-// the given hosts must all be good and be sufficiently spaced apart. It returns
-// the (root, host) pairs that were successfully migrated; the caller is
-// responsible for persisting them.
-func (m *Migrator) uploadShards(ctx context.Context, slab Slab, shards [][]byte, available []types.PublicKey, log *zap.Logger) ([]Shard, error) {
+func (m *Migrator) uploadShards(ctx context.Context, slab Slab, shards [][]byte, available []types.PublicKey, priority []int, log *zap.Logger) ([]Shard, error) {
 	if len(slab.Sectors) != len(shards) {
-		panic(fmt.Sprintf("slab %s has %d sectors but %d shards", slab.ID, len(slab.Sectors), len(shards))) // developer error
+		panic(fmt.Sprintf("slab %s has %d sectors but %d shards", slab.ID, len(slab.Sectors), len(shards)))
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// defensive programming to ensure shards are
-	// never uploaded to the same host twice.
 	var used sync.Map
 	for _, sector := range slab.Sectors {
 		if sector.HostKey != nil {
@@ -38,10 +31,6 @@ func (m *Migrator) uploadShards(ctx context.Context, slab Slab, shards [][]byte,
 		}
 	}
 
-	// Prioritize filters unusable hosts; PickWrite re-scores on each
-	// call so concurrent shard goroutines see each other's inflight
-	// reservations and disperse across less-busy hosts. poolMu
-	// serializes access to the shared `available` slice header.
 	available = m.hosts.Prioritize(available)
 	var poolMu sync.Mutex
 
@@ -53,15 +42,37 @@ func (m *Migrator) uploadShards(ctx context.Context, slab Slab, shards [][]byte,
 		return host, release, ok
 	}
 
-	var wg sync.WaitGroup
-	sema := make(chan struct{}, 10)
-	var migratedMu sync.Mutex
-	migrated := make([]Shard, 0, len(shards))
-top:
+	type uploadItem struct {
+		index    int
+		priority int
+	}
+	items := make([]uploadItem, 0, len(shards))
 	for i := range shards {
 		if shards[i] == nil {
 			continue
 		}
+		p := 1
+		if priority != nil {
+			p = priority[i]
+		}
+		items = append(items, uploadItem{index: i, priority: p})
+	}
+	scarce := len(items) > len(available)
+	if scarce {
+		slices.SortStableFunc(items, func(a, b uploadItem) int { return a.priority - b.priority })
+	}
+	concurrency := 10
+	if scarce {
+		concurrency = 1
+	}
+
+	var wg sync.WaitGroup
+	sema := make(chan struct{}, concurrency)
+	var migratedMu sync.Mutex
+	migrated := make([]Shard, 0, len(shards))
+top:
+	for _, item := range items {
+		i := item.index
 
 		select {
 		case <-ctx.Done():
@@ -85,11 +96,7 @@ top:
 					}
 
 					log := log.With(zap.Stringer("hostKey", hostKey))
-					// upload the shard. The candidates were vetted when the
-					// migration was prepared, so there is no per-upload
-					// usability re-check; a host that went bad since simply
-					// fails the RPC and the shard is retried on the next
-					// candidate.
+
 					start := time.Now()
 					timeoutCtx, timeoutCancel := context.WithTimeout(ctx, m.shardTimeout)
 					result, err := m.hosts.WriteSector(timeoutCtx, m.migrationAccountKey, hostKey, shard)
@@ -99,24 +106,19 @@ top:
 					if err != nil {
 						elapsed := time.Since(start)
 						log.Debug("failed to upload shard", zap.Duration("elapsed", elapsed), zap.Error(err))
-						// demote the host if it hit the per-shard timeout while
-						// the overall migration is still in progress.
+
 						if timedOut && ctx.Err() == nil {
 							log.Debug("demoting host for failed upload", zap.Error(err))
 							m.hosts.AddTimedOutRPC(hostKey, true, uint64(len(shard)), elapsed)
 						}
 						continue
 					} else if result.Root != shardRoot {
-						// note: since the RHP verifies that the root returned by the host
-						// matches the data, this will only happen if the roots pinned
-						// by the client were incorrect.
-						//
-						// since there is no way to verify, log and stop migration
+
 						cancel()
 						log.Error("shard root mismatch after upload, user data corrupt", zap.Stringer("expected", shardRoot), zap.Stringer("actual", result.Root))
 						return
 					} else if _, existed := used.Swap(hostKey, struct{}{}); existed {
-						log.Panic("host already used for another shard", zap.Stringer("hostKey", hostKey)) // developer error
+						log.Panic("host already used for another shard", zap.Stringer("hostKey", hostKey))
 					}
 
 					migratedMu.Lock()
@@ -127,7 +129,7 @@ top:
 			})
 		}
 	}
-	wg.Wait() // wait for all inflight uploads to finish
+	wg.Wait()
 	if len(migrated) == 0 {
 		return nil, fmt.Errorf("no shards were uploaded during migration")
 	}

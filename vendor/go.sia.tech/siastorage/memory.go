@@ -8,11 +8,8 @@ import (
 	proto4 "go.sia.tech/core/rhp/v4"
 )
 
-const fallbackSystemMemory = 1 << 30 // 1 GiB
+const fallbackSystemMemory = 1 << 30
 
-// defaultMemoryBudget returns roughly 10% of the memory available to the
-// process, computed once. systemMemory is implemented per OS; Linux includes
-// the process's cgroup limit. A configured Go memory limit further caps it.
 var defaultMemoryBudget = sync.OnceValue(func() uint64 {
 	total := systemMemory()
 	if total == 0 {

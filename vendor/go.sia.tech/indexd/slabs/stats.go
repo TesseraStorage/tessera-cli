@@ -1,7 +1,5 @@
 package slabs
 
-// SectorsStats reports statistics about the sectors and slabs stored in the
-// database.
 type SectorsStats struct {
 	Slabs       int64 `json:"slabs"`
 	Migrated    int64 `json:"migrated"`
@@ -13,8 +11,6 @@ type SectorsStats struct {
 	CheckFailed int64 `json:"checkFailed"`
 }
 
-// SectorStats reports statistics about the sectors and slabs stored in the
-// database.
 func (m *SlabManager) SectorStats() (SectorsStats, error) {
 	return m.store.SectorStats()
 }

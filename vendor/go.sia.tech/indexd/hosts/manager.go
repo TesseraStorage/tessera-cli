@@ -28,10 +28,8 @@ const (
 
 	pruneFrequency                  = time.Hour * 24
 	pruneMinConsecutiveScanFailures = 10
-	pruneMinDowntime                = time.Hour * 24 * 365 // 1 year
+	pruneMinDowntime                = time.Hour * 24 * 365
 
-	// stuckFrequency represents how often we check for stuck hosts and
-	// register an alert if there are any
 	stuckFrequency = time.Hour
 
 	scanThreads                    = 50
@@ -44,18 +42,10 @@ const (
 var (
 	errNodeOffline = errors.New("node is offline")
 
-	// ErrBadHost is returned when a host can't be interacted with due to being
-	// considered bad.
 	ErrBadHost = errors.New("host is bad")
 
 	alertStuckHostsID = alerts.RandomAlertID()
 
-	// badQUICPorts is the set of ports blocked by browsers for QUIC/WebTransport
-	// connections. Hosts announcing QUIC on these ports will be unreachable from
-	// browsers.
-	//
-	// https://fetch.spec.whatwg.org/#port-blocking
-	// https://searchfox.org/firefox-release/source/netwerk/base/nsIOService.cpp#122-206
 	badQUICPorts = map[int]struct{}{
 		1: {}, 7: {}, 9: {}, 11: {}, 13: {}, 15: {},
 		17: {}, 19: {}, 20: {}, 21: {}, 22: {}, 23: {},
@@ -74,8 +64,6 @@ var (
 	}
 )
 
-// IsBadQUICAddress reports whether the given address is a QUIC address
-// announced on a port blocked by browsers for QUIC/WebTransport.
 func IsBadQUICAddress(na chain.NetAddress) bool {
 	if na.Protocol != quic.Protocol {
 		return false
@@ -93,15 +81,10 @@ func IsBadQUICAddress(na chain.NetAddress) bool {
 }
 
 type (
-	// A HostClient provides methods to interact with a host over RHP4.
 	HostClient interface {
-		// Prices returns a valid price table for the host with the given public key.
-		// The prices returned may be cached, but must be valid for at least a short
-		// period of time.
 		Prices(ctx context.Context, hostKey types.PublicKey) (proto4.HostPrices, error)
 	}
 
-	// HostManager manages the host announcements.
 	HostManager struct {
 		announcementMaxAge time.Duration
 		scanFrequency      time.Duration
@@ -122,7 +105,6 @@ type (
 		log *zap.Logger
 	}
 
-	// HostStats contains various statistics about a single host.
 	HostStats struct {
 		AccountUsage        types.Currency         `json:"accountUsage"`
 		ActiveContractsSize int64                  `json:"activeContractsSize"`
@@ -143,26 +125,19 @@ type (
 		GoodForUpload       bool                   `json:"goodForUpload"`
 	}
 
-	// OnlineChecker defines an interface to check whether the indexer is online. It's
-	// used to ensure hosts aren't punished for failing a scan if the indexer is
-	// offline.
 	OnlineChecker interface {
 		IsOnline() bool
 	}
 
-	// Resolver defines an interface to resolve hostnames.
 	Resolver interface {
 		LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
 	}
 
-	// Scanner defines an interface to scan hosts.
 	Scanner interface {
 		ScanSiamux(context.Context, types.PublicKey, string) (proto4.HostSettings, error)
 		ScanQuic(context.Context, types.PublicKey, string) (proto4.HostSettings, error)
 	}
 
-	// Store defines an interface to fetch hosts that need to be scanned and
-	// persist the scan results in the database.
 	Store interface {
 		Host(hk types.PublicKey) (Host, error)
 		Hosts(offset, limit int, queryOpts ...HostQueryOpt) ([]Host, error)
@@ -187,56 +162,46 @@ type (
 		UpdateHostPrices(hostKey types.PublicKey, prices proto4.HostPrices) error
 		UpdateHostScan(hostKey types.PublicKey, hs proto4.HostSettings, loc geoip.Location, scanSucceeded bool, nextScan time.Time) error
 
+		RecordFundingMiss(hostKey types.PublicKey) error
+		RecordFundingSuccess(hostKey types.PublicKey) error
+
 		UsabilitySettings() (UsabilitySettings, error)
 		UpdateUsabilitySettings(us UsabilitySettings) error
 
 		AggregatedHostStats() (AggregatedHostStats, error)
 	}
 
-	// AlertsManager defines an interface to register alerts.
 	AlertsManager interface {
 		RegisterAlert(alert alerts.Alert) error
 		DismissAlerts(ids ...types.Hash256)
 	}
 
-	// Syncer defines an interface that exposes the Peers method.
 	Syncer interface {
 		Peers() []*syncer.Peer
 	}
 
-	// UpdateTx defines what the host manager needs to atomically process a
-	// chain update in the database.
 	UpdateTx interface {
 		AddHostAnnouncement(hk types.PublicKey, ha chain.V2HostAnnouncement, ts time.Time) error
 	}
 
-	// A Locator maps IP addresses to their location.
 	Locator interface {
 		Close() error
 		Locate(ip net.IP) (geoip.Location, error)
 	}
 )
 
-// RHP4Addrs returns the addresses of the host.
 func (h *Host) RHP4Addrs() []chain.NetAddress {
 	return h.Addresses
 }
 
-// Host returns the host with the given key.
 func (hm *HostManager) Host(ctx context.Context, hostKey types.PublicKey) (Host, error) {
 	return hm.store.Host(hostKey)
 }
 
-// Hosts returns a list of hosts filtered by the given query options.
 func (hm *HostManager) Hosts(ctx context.Context, offset, limit int, queryOpts ...HostQueryOpt) ([]Host, error) {
 	return hm.store.Hosts(offset, limit, queryOpts...)
 }
 
-// ImportHost adds a host and its addresses to the set of hosts to be scanned
-// and returns the resulting host. If the host is already known, its addresses
-// are replaced and it is queued for the next scan. Contrary to an announcement,
-// which drops the addresses it can't use, the whole import is rejected if any
-// address is invalid.
 func (hm *HostManager) ImportHost(ctx context.Context, hostKey types.PublicKey, addresses []chain.NetAddress) (Host, error) {
 	if hostKey == (types.PublicKey{}) {
 		return Host{}, fmt.Errorf("%w: public key is required", ErrInvalidHostKey)
@@ -261,58 +226,54 @@ func (hm *HostManager) ImportHost(ctx context.Context, hostKey types.PublicKey, 
 	return hm.store.Host(hostKey)
 }
 
-// UsableHosts returns a list of hosts that are not blocked, usable and have an
-// active contract. It returns only the host's public key and addresses.
 func (hm *HostManager) UsableHosts(ctx context.Context, offset, limit int, opts ...UsableHostQueryOpt) ([]HostInfo, error) {
 	return hm.store.UsableHosts(offset, limit, opts...)
 }
 
-// HostsForFunding returns a list of hosts that have accounts that need funding
 func (hm *HostManager) HostsForFunding(ctx context.Context) ([]types.PublicKey, error) {
 	return hm.store.HostsForFunding()
 }
 
-// HostsForPruning returns a list of hosts with sectors that need pruning
 func (hm *HostManager) HostsForPruning(ctx context.Context) ([]types.PublicKey, error) {
 	return hm.store.HostsForPruning()
 }
 
-// HostsForPinning returns a list of hosts that have sectors that need pinning
 func (hm *HostManager) HostsForPinning(ctx context.Context) ([]types.PublicKey, error) {
 	return hm.store.HostsForPinning()
 }
 
-// BlockHosts blocks the given hosts for the given list of reasons
 func (hm *HostManager) BlockHosts(ctx context.Context, hostKeys []types.PublicKey, reasons []string) error {
 	return hm.store.BlockHosts(hostKeys, reasons)
 }
 
-// HostsWithUnpinnableSectors returns any hosts that have sectors that could not be pinned
 func (hm *HostManager) HostsWithUnpinnableSectors(ctx context.Context) ([]types.PublicKey, error) {
 	return hm.store.HostsWithUnpinnableSectors()
 }
 
-// BlockedHosts returns a list of blocked hosts
 func (hm *HostManager) BlockedHosts(ctx context.Context, offset, limit int) ([]types.PublicKey, error) {
 	return hm.store.BlockedHosts(offset, limit)
 }
 
-// UnblockHost unblocks the given host
 func (hm *HostManager) UnblockHost(ctx context.Context, hk types.PublicKey) error {
 	return hm.store.UnblockHost(hk)
 }
 
-// ResetLostSectors resets the lost sectors count for the given host
 func (hm *HostManager) ResetLostSectors(ctx context.Context, hk types.PublicKey) error {
 	return hm.store.ResetLostSectors(hk)
 }
 
-// NewManager creates a new host manager.
+func (hm *HostManager) RecordFundingMiss(ctx context.Context, hk types.PublicKey) error {
+	return hm.store.RecordFundingMiss(hk)
+}
+
+func (hm *HostManager) RecordFundingSuccess(ctx context.Context, hk types.PublicKey) error {
+	return hm.store.RecordFundingSuccess(hk)
+}
+
 func NewManager(syncer Syncer, locator Locator, client HostClient, store Store, alerter AlertsManager, opts ...Option) (*HostManager, error) {
-	// uses Cloudflare 1.1.1.1 for when OS resolver fails
+
 	fallbackResolver := &net.Resolver{
-		// PreferGo allows us to use our own dialer
-		// https://github.com/golang/go/issues/35561
+
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, "1.1.1.1:53")
@@ -395,16 +356,11 @@ func NewManager(syncer Syncer, locator Locator, client HostClient, store Store, 
 	return m, nil
 }
 
-// Close closes the manager.
 func (m *HostManager) Close() error {
 	m.tg.Stop()
 	return nil
 }
 
-// TriggerHostScanning triggers a scan of the hosts that are due for scanning.
-// If force is true, every known host is scanned regardless of when its next
-// scan is scheduled. Triggering is best-effort, it is a no-op if a scan of the
-// same kind is already queued.
 func (m *HostManager) TriggerHostScanning(force bool) {
 	ch := m.triggerHostScanningChan
 	if force {
@@ -416,29 +372,22 @@ func (m *HostManager) TriggerHostScanning(force bool) {
 	}
 }
 
-// UsabilitySettings returns the current usability settings.
 func (m *HostManager) UsabilitySettings(ctx context.Context) (UsabilitySettings, error) {
 	return m.store.UsabilitySettings()
 }
 
-// UpdateUsabilitySettings updates the host's usability settings.
 func (m *HostManager) UpdateUsabilitySettings(ctx context.Context, us UsabilitySettings) error {
-	// perhaps this should reset next_scan to NOW() on all hosts that succeeded their last scan?
+
 	return m.store.UpdateUsabilitySettings(us)
 }
 
-// Usable refreshes the host's prices and checks whether the host is still usable.
-// If the host is bad, it returns (false, nil).
-//
-// This method is more efficient than [HostManager.ScannedHost] as it does not
-// require the host to be reachable on all announced addresses.
 func (m *HostManager) Usable(ctx context.Context, hostKey types.PublicKey) (bool, error) {
-	// fetch host
+
 	host, err := m.store.Host(hostKey)
 	if err != nil {
 		return false, fmt.Errorf("failed to get host, %w", err)
 	} else if host.Blocked {
-		// only check blocked, as usability may change after updating prices
+
 		return false, nil
 	}
 
@@ -446,7 +395,7 @@ func (m *HostManager) Usable(ctx context.Context, hostKey types.PublicKey) (bool
 	if err != nil {
 		return false, fmt.Errorf("failed to fetch host prices, %w", err)
 	} else if err := prices.Validate(hostKey); err != nil {
-		return false, nil // host somehow returned bad prices
+		return false, nil
 	}
 
 	err = m.store.UpdateHostPrices(hostKey, prices)
@@ -457,13 +406,8 @@ func (m *HostManager) Usable(ctx context.Context, hostKey types.PublicKey) (bool
 	return host.IsGood(), err
 }
 
-// WithScannedHost calls the given function with the Host with the given host
-// key. If the call fails due to the host's price table being outdated, it will
-// scan the host and try again. If the host is bad, it returns ErrBadHost.
-// NOTE: It's important that the function passed to WithScannedHost can be
-// called twice.
 func (m *HostManager) WithScannedHost(ctx context.Context, hk types.PublicKey, fn func(h Host) error) error {
-	// fetch host
+
 	host, err := m.store.Host(hk)
 	if err != nil {
 		return fmt.Errorf("failed to get host, %w", err)
@@ -471,18 +415,15 @@ func (m *HostManager) WithScannedHost(ctx context.Context, hk types.PublicKey, f
 		return fmt.Errorf("%w: blocked=%t, usable=%t", ErrBadHost, host.Blocked, host.Usability.Usable())
 	}
 
-	// optimistically call the function if the prices are still valid for a
-	// bit
 	const validPriceBuf = 5 * time.Minute
 	if host.Settings.Prices.ValidUntil.After(time.Now().Add(validPriceBuf)) {
 		if err := fn(host); err != nil && !errors.Is(err, proto4.ErrPricesExpired) {
 			return err
 		} else if err == nil {
-			return nil // 'fn' succeeded so we're done
+			return nil
 		}
 	}
 
-	// scan the host if the prices were outdated
 	host, err = m.ScanHost(ctx, hk)
 	if err != nil {
 		return fmt.Errorf("failed to scan host, %w", err)
@@ -490,19 +431,37 @@ func (m *HostManager) WithScannedHost(ctx context.Context, hk types.PublicKey, f
 		return fmt.Errorf("%w: blocked=%t, usable=%t", ErrBadHost, host.Blocked, host.Usability.Usable())
 	}
 
-	// try again
 	return fn(host)
 }
 
-// ScanHost scans the host with given host key and returns it with updated
-// settings and checks.
-//
-// It will dial every address the host has announced and only return the host if it
-// was reachable on all addresses. If the host is unreachable, it returns an
-// error. If the host is bad, it returns ErrBadHost.
-//
-// This should be used sparingly as it performs significantly more network I/O than
-// necessary.
+func (m *HostManager) WithScannedHostForServicing(ctx context.Context, hk types.PublicKey, fn func(h Host) error) error {
+
+	host, err := m.store.Host(hk)
+	if err != nil {
+		return fmt.Errorf("failed to get host, %w", err)
+	} else if !host.IsGoodForServicing() {
+		return fmt.Errorf("%w: blocked=%t, usableForServicing=%t", ErrBadHost, host.Blocked, host.Usability.UsableForServicing())
+	}
+
+	const validPriceBufServicing = 5 * time.Minute
+	if host.Settings.Prices.ValidUntil.After(time.Now().Add(validPriceBufServicing)) {
+		if err := fn(host); err != nil && !errors.Is(err, proto4.ErrPricesExpired) {
+			return err
+		} else if err == nil {
+			return nil
+		}
+	}
+
+	host, err = m.ScanHost(ctx, hk)
+	if err != nil {
+		return fmt.Errorf("failed to scan host, %w", err)
+	} else if !host.IsGoodForServicing() {
+		return fmt.Errorf("%w: blocked=%t, usableForServicing=%t", ErrBadHost, host.Blocked, host.Usability.UsableForServicing())
+	}
+
+	return fn(host)
+}
+
 func (m *HostManager) ScanHost(ctx context.Context, hk types.PublicKey) (Host, error) {
 	logger := m.log.With(zap.Stringer("hk", hk))
 
@@ -550,10 +509,9 @@ func (m *HostManager) ScanHost(ctx context.Context, hk types.PublicKey) (Host, e
 	return m.store.Host(hk)
 }
 
-// UpdateChainState updates the host announcements in the database.
 func (m *HostManager) UpdateChainState(tx UpdateTx, applied []chain.ApplyUpdate) error {
 	for _, update := range applied {
-		// ignore announcements that are too old
+
 		if time.Since(update.Block.Timestamp) > time.Duration(m.announcementMaxAge) {
 			continue
 		}
@@ -582,14 +540,10 @@ func (m *HostManager) UpdateChainState(tx UpdateTx, applied []chain.ApplyUpdate)
 	return nil
 }
 
-// Stats returns statistics about the hosts in the database.
 func (m *HostManager) Stats(ctx context.Context, offset, limit int) ([]HostStats, error) {
 	return m.store.HostStats(offset, limit)
 }
 
-// hostsForScanning returns the public keys of the hosts that need to be
-// scanned, if force is true, this method will return the public keys of all
-// hosts in the database.
 func (m *HostManager) hostsForScanning(force bool) []types.PublicKey {
 	if !force {
 		hosts, err := m.store.HostsForScanning()
@@ -600,8 +554,6 @@ func (m *HostManager) hostsForScanning(force bool) []types.PublicKey {
 		return hosts
 	}
 
-	// forced scans are operator-triggered and infrequent, so it's fine to pay
-	// the price here and fetch all hosts only to get their public keys
 	hosts, err := m.store.Hosts(0, math.MaxInt)
 	if err != nil {
 		m.log.Error("failed to get hosts for scanning", zap.Error(err))
@@ -684,10 +636,6 @@ loop:
 	}
 }
 
-// unblockUsableHosts unblocks hosts that were blocked for failing usability
-// checks but that are usable again and no longer have any active contracts.
-// Only reasons that correspond to usability checks are removed; any other
-// blocklist reasons are left intact.
 func (m *HostManager) unblockUsableHosts(ctx context.Context) (int, error) {
 	const batchSize = 100
 	var toUnblock []types.PublicKey
@@ -714,8 +662,6 @@ func (m *HostManager) unblockUsableHosts(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	// removing reasons not present on a host is a no-op, so strip all usability
-	// reasons unconditionally while preserving manual blocklist reasons.
 	unblocked, err := m.store.RemoveBlocklistReasons(toUnblock, Usability{}.FailedChecks())
 	if err != nil {
 		return 0, fmt.Errorf("failed to remove usability blocklist reasons: %w", err)
@@ -752,11 +698,6 @@ func (m *HostManager) registerStuckHostsAlert() {
 	}
 }
 
-// fetchSettings uses the given scanner to fetch the settings of the host with
-// given public key. It only returns the settings if the host is available on
-// every address. The only error this function returns is [context.Canceled],
-// other errors that occur during the resolving and parsing are debug logged but
-// otherwise ignored.
 func fetchSettings(ctx context.Context, scanner Scanner, hk types.PublicKey, addresses []chain.NetAddress, log *zap.Logger) (proto4.HostSettings, error) {
 	var settings []proto4.HostSettings
 	for _, addr := range addresses {
@@ -768,7 +709,7 @@ func fetchSettings(ctx context.Context, scanner Scanner, hk types.PublicKey, add
 		case quic.Protocol:
 			hs, err = scanner.ScanQuic(ctx, hk, addr.Address)
 		default:
-			continue // ignore
+			continue
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return proto4.HostSettings{}, err
@@ -777,24 +718,20 @@ func fetchSettings(ctx context.Context, scanner Scanner, hk types.PublicKey, add
 				zap.String("address", addr.Address),
 				zap.String("protocol", string(addr.Protocol)),
 				zap.Error(err))
-			settings = nil // require host to be available on all addresses
+			settings = nil
 			break
 		}
 		settings = append(settings, hs)
 	}
 
-	// return a random setting to avoid the host cheating us by providing
-	// different settings over different addresses or protocols
 	if len(settings) == 0 {
 		return proto4.HostSettings{}, nil
 	}
 	return settings[frand.Intn(len(settings))], nil
 }
 
-// calculateNextScanTime calculates the time of the next scan based on the given
-// parameters.
 func calculateNextScanTime(lastScan time.Time, success bool, consecScanFailures int, interval time.Duration, offsetHours, expBackoffHours, expBackoffHoursMax int) time.Time {
-	// sanity check input
+
 	if interval == 0 {
 		panic("interval can not be zero")
 	} else if offsetHours < 0 {
@@ -812,11 +749,6 @@ func calculateNextScanTime(lastScan time.Time, success bool, consecScanFailures 
 	return lastScan.Add(expBackoff)
 }
 
-// resolveHost uses the given resolver to resolve the given list of host
-// addresses. It returns a filtered list of addresses, leaving out any invalid
-// and/or private addresses, and a list of networks in CIDR notation. The only
-// error this function returns is [context.Canceled], other errors that occur
-// during the resolving and parsing are debug logged but otherwise ignored.
 func resolveHost(ctx context.Context, resolver Resolver, locator Locator, addresses []chain.NetAddress, log *zap.Logger) ([]chain.NetAddress, geoip.Location, error) {
 	var filtered []chain.NetAddress
 	var loc geoip.Location
@@ -872,7 +804,7 @@ func isPrivateIP(ip net.IP) bool {
 		{IP: net.IPv4(10, 0, 0, 0), Mask: net.CIDRMask(8, 32)},
 		{IP: net.IPv4(172, 16, 0, 0), Mask: net.CIDRMask(12, 32)},
 		{IP: net.IPv4(192, 168, 0, 0), Mask: net.CIDRMask(16, 32)},
-		{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}, // CGNAT
+		{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)},
 		{IP: net.ParseIP("fc00::"), Mask: net.CIDRMask(7, 128)},
 		{IP: net.ParseIP("fe80::"), Mask: net.CIDRMask(10, 128)},
 	}

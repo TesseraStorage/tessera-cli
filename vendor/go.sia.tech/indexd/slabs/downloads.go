@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,19 +21,13 @@ import (
 
 var errNotEnoughShards = errors.New("not enough shards")
 
-// defaultRecoveryChunkSize is the default size of the segment-aligned byte
-// range requested from each host during recovery. It must be a multiple of
-// proto.LeafSize.
-const defaultRecoveryChunkSize = 1 << 20 // 1 MiB
+const maxRepairRaceCandidates = 15
+
+const defaultRecoveryChunkSize = 1 << 20
 
 const (
-	// raceFactor scales the chunk read estimate to decide when to start a
-	// parallel download against a slow host. It matches the Rust SDK.
 	raceFactor = 1.5
 
-	// minRaceInterval floors the adaptive race interval so a fast network
-	// (where the estimate dips below typical RPC latency) doesn't dogpile
-	// hosts with redundant reads.
 	minRaceInterval = 200 * time.Millisecond
 )
 
@@ -41,11 +36,6 @@ type slabDownload struct {
 	index int
 }
 
-// slabRecovery coordinates the chunked recovery of a single slab. Rather than
-// downloading whole sectors from MinShards hosts, the sector is split into
-// segment-aligned byte-range chunks that are recovered concurrently and spread
-// across all available hosts. Allowing a slab download that requires 10 shards
-// out of 30 to actually leverage 30 hosts.
 type slabRecovery struct {
 	m        *Migrator
 	slab     Slab
@@ -53,36 +43,23 @@ type slabRecovery struct {
 	rs       reedsolomon.Encoder
 	log      *zap.Logger
 
-	// out holds the decrypted, reconstructed plaintext for every required
-	// shard index; all other indices are nil. Each chunk writes into the
-	// [off, off+len) window of every required shard.
+	hostCosts map[types.PublicKey]types.Currency
+
 	out [][]byte
 
-	// excluded tracks hosts that reported a lost sector mid-recovery so that
-	// later chunks skip them. lost accumulates the (host, root) pairs reported
-	// lost so the caller can persist them after recovery completes rather than
-	// writing to the store mid-download.
 	mu       sync.Mutex
 	excluded map[types.PublicKey]struct{}
 	lost     []Shard
 }
 
-// recoverShards downloads enough segment-aligned chunks of the slab's sectors,
-// spread across all available hosts, to reconstruct the shards marked in
-// required. It returns a slice of length len(slab.Sectors) where each required
-// index holds the decrypted, reconstructed plaintext shard and all other
-// indices are nil. Any sectors a host reported lost during recovery are
-// returned in lost (populated even when an error is returned) so the caller can
-// persist them.
-func (m *Migrator) recoverShards(ctx context.Context, slab Slab, required []bool, log *zap.Logger) (shards [][]byte, lost []Shard, err error) {
+func (m *Migrator) recoverShards(ctx context.Context, slab Slab, required []bool, hostCosts map[types.PublicKey]types.Currency, log *zap.Logger) (shards [][]byte, lost []Shard, err error) {
 	if len(required) != len(slab.Sectors) {
-		panic(fmt.Sprintf("slab %s has %d sectors but %d required flags", slab.ID, len(slab.Sectors), len(required))) // developer error
+		panic(fmt.Sprintf("slab %s has %d sectors but %d required flags", slab.ID, len(slab.Sectors), len(required)))
 	}
 
 	rs, err := reedsolomon.New(int(slab.MinShards), len(slab.Sectors)-int(slab.MinShards))
 	if err != nil {
-		// New only errors on invalid parameters, which originate from the
-		// database and should always be valid.
+
 		log.Panic("failed to create reedsolomon encoder", zap.Error(err))
 	}
 
@@ -94,16 +71,16 @@ func (m *Migrator) recoverShards(ctx context.Context, slab Slab, required []bool
 	}
 
 	r := &slabRecovery{
-		m:        m,
-		slab:     slab,
-		required: required,
-		rs:       rs,
-		log:      log,
-		out:      out,
-		excluded: make(map[types.PublicKey]struct{}),
+		m:         m,
+		slab:      slab,
+		required:  required,
+		rs:        rs,
+		log:       log,
+		hostCosts: hostCosts,
+		out:       out,
+		excluded:  make(map[types.PublicKey]struct{}),
 	}
 
-	// determine the segment-aligned chunk size
 	chunkSize := m.recoveryChunkSize
 	if chunkSize <= 0 || chunkSize > proto.SectorSize {
 		chunkSize = proto.SectorSize
@@ -115,10 +92,6 @@ func (m *Migrator) recoverShards(ctx context.Context, slab Slab, required []bool
 
 	numChunks := (proto.SectorSize + chunkSize - 1) / chunkSize
 
-	// run multiple chunks concurrently so we engage more than MinShards hosts
-	// at once. spread is the number of disjoint MinShards host groups that fit
-	// across the available shards; with one chunk per group we light up close
-	// to every host without heavily oversubscribing any single one.
 	spread := max(len(slab.Sectors)/int(slab.MinShards), 1)
 	concurrency := min(spread, numChunks)
 
@@ -168,10 +141,6 @@ chunkLoop:
 	return out, lost, nil
 }
 
-// raceInterval returns how long recoverChunk waits without progress before
-// hedging a chunk read against an additional host. It is derived from the
-// network-wide read-throughput estimate (scaled by raceFactor), floored by
-// minRaceInterval and capped by the hard per-RPC shardTimeout.
 func (m *Migrator) raceInterval(length uint64) time.Duration {
 	d := time.Duration(float64(m.hosts.ReadEstimate(length)) * raceFactor)
 	if d < minRaceInterval {
@@ -183,9 +152,6 @@ func (m *Migrator) raceInterval(length uint64) time.Duration {
 	return d
 }
 
-// recoverChunk downloads the [offset, offset+length) byte range of MinShards of
-// the slab's sectors, spread across the available hosts, then decrypts and
-// reconstructs that range for every required shard.
 func (r *slabRecovery) recoverChunk(ctx context.Context, offset, length uint64) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -194,8 +160,6 @@ func (r *slabRecovery) recoverChunk(ctx context.Context, offset, length uint64) 
 	cols := make([][]byte, len(r.slab.Sectors))
 	var downloaded atomic.Uint32
 
-	// build the candidate set: sectors that still have a host, deduplicated
-	// and minus any host excluded by a concurrent chunk.
 	slabHosts := make(map[types.PublicKey]slabDownload)
 	candidates := make([]types.PublicKey, 0, len(r.slab.Sectors))
 	r.mu.Lock()
@@ -205,7 +169,7 @@ func (r *slabRecovery) recoverChunk(ctx context.Context, offset, length uint64) 
 		} else if _, excluded := r.excluded[*sector.HostKey]; excluded {
 			continue
 		} else if _, exists := slabHosts[*sector.HostKey]; exists {
-			continue // prevent duplicates
+			continue
 		}
 		candidates = append(candidates, *sector.HostKey)
 		slabHosts[*sector.HostKey] = slabDownload{
@@ -215,7 +179,8 @@ func (r *slabRecovery) recoverChunk(ctx context.Context, offset, length uint64) 
 	}
 	r.mu.Unlock()
 
-	// helper to download a chunk of a shard from a host
+	candidates = filterRepairCandidates(candidates, r.hostCosts, int(r.slab.MinShards), r.log)
+
 	sema := make(chan struct{}, r.slab.MinShards)
 	downloadShard := func(ctx context.Context, hostKey types.PublicKey, sector slabDownload, log *zap.Logger) error {
 		defer func() {
@@ -230,9 +195,13 @@ func (r *slabRecovery) recoverChunk(ctx context.Context, offset, length uint64) 
 		if _, err := m.hosts.ReadSector(ctx, m.migrationAccountKey, hostKey, sector.root, buf, offset, length); err != nil {
 			if isErrLostSector(err) {
 				log.Debug("host reports sector lost or corrupt", zap.Duration("elapsed", time.Since(start)))
-				// exclude the host from subsequent chunks and record the sector
-				// as lost so the caller can persist it once recovery completes.
+
 				r.markLost(hostKey, sector.root)
+			} else if isErrNotEnoughFunds(err) {
+
+				log.Debug("host refused read: insufficient account balance",
+					zap.Duration("elapsed", time.Since(start)), zap.Stringer("hostKey", hostKey))
+				r.exclude(hostKey)
 			} else if !errors.Is(err, mux.ErrClosedStream) && !errors.Is(err, ctx.Err()) {
 				log.Debug("failed to download shard", zap.Duration("elapsed", time.Since(start)), zap.Error(err))
 			}
@@ -257,25 +226,19 @@ func (r *slabRecovery) recoverChunk(ctx context.Context, offset, length uint64) 
 			start := time.Now()
 			if err := downloadShard(timeoutCtx, hostKey, sector, log); err != nil {
 				log.Debug("shard download failed", zap.Error(err))
-				// non-blocking send to indicate a failure
+
 				select {
 				case failedCh <- struct{}{}:
 				default:
 				}
-				// a host gets demoted if either
-				// 1. it hit the shard timeout
-				// 2. it was part of the initial batch of hosts and was interrupted
+
 				switch {
 				case timeoutCtx.Err() != nil && ctx.Err() == nil:
-					// the host burned the entire shard timeout, which also
-					// tells us how slow it is; record that so it doesn't stay
-					// in the unsampled bucket that outranks measured hosts.
+
 					log.Debug("demoting host for failed download", zap.Error(err))
 					m.hosts.AddTimedOutRPC(hostKey, false, length, time.Since(start))
 				case initial && ctx.Err() != nil:
-					// interrupted because the race was already won. It was
-					// slower than the winners, but it never got its full
-					// deadline, so there is no worst-case throughput to infer.
+
 					log.Debug("demoting host for failed download", zap.Error(err))
 					m.hosts.AddFailedRPC(hostKey)
 				}
@@ -301,8 +264,6 @@ initialLoop:
 		spawnDownload(hostKey, slabHosts[hostKey], releases[i], true)
 	}
 
-	// hedge against slow shards on an adaptive interval sized to the expected
-	// time to read this chunk, decoupled from the hard per-RPC shardTimeout.
 	raceInterval := m.raceInterval(length)
 	timer := time.NewTimer(raceInterval)
 	defer timer.Stop()
@@ -312,13 +273,12 @@ raceLoop:
 		case <-ctx.Done():
 			break raceLoop
 		case <-failedCh:
-			// a download has failed - hedge immediately
+
 		case <-timer.C:
-			// no progress within the race interval - hedge against slow shards
+
 			r.log.Debug("racing slow shards", zap.Uint32("downloaded", downloaded.Load()), zap.Uint32("required", uint32(r.slab.MinShards)), zap.Duration("raceInterval", raceInterval))
 		}
 
-		// reset the race interval before attempting the next hedge
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
@@ -329,8 +289,7 @@ raceLoop:
 
 		select {
 		case sema <- struct{}{}:
-			// re-pick the best remaining candidate atomically so we see
-			// fresh inflight state from other concurrent downloads.
+
 			picked, pickReleases, rem := m.hosts.PickReads(remaining, 1)
 			if len(picked) == 0 {
 				break raceLoop
@@ -353,12 +312,8 @@ raceLoop:
 	return r.reconstructChunk(offset, length, cols)
 }
 
-// reconstructChunk decrypts the downloaded columns in place, reconstructs the
-// required shards for the [offset, offset+length) range and writes them into
-// the recovery's output buffers.
 func (r *slabRecovery) reconstructChunk(offset, length uint64, cols [][]byte) error {
-	// the chacha20 block counter is the leaf offset into the sector; offset is
-	// segment (leaf) aligned so this is exact.
+
 	counter := uint32(offset / proto.LeafSize)
 	nonce := make([]byte, 24)
 	for i, col := range cols {
@@ -384,8 +339,6 @@ func (r *slabRecovery) reconstructChunk(offset, length uint64, cols [][]byte) er
 	return nil
 }
 
-// markLost excludes the host from subsequent chunks and records the sector as
-// lost on that host for the caller to persist after recovery.
 func (r *slabRecovery) markLost(hostKey types.PublicKey, root types.Hash256) {
 	r.mu.Lock()
 	r.excluded[hostKey] = struct{}{}
@@ -393,7 +346,12 @@ func (r *slabRecovery) markLost(hostKey types.PublicKey, root types.Hash256) {
 	r.mu.Unlock()
 }
 
-// lostShards returns the sectors reported lost during recovery.
+func (r *slabRecovery) exclude(hostKey types.PublicKey) {
+	r.mu.Lock()
+	r.excluded[hostKey] = struct{}{}
+	r.mu.Unlock()
+}
+
 func (r *slabRecovery) lostShards() []Shard {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -407,4 +365,40 @@ func isErrLostSector(err error) bool {
 
 func isErrNotEnoughFunds(err error) bool {
 	return err != nil && strings.Contains(err.Error(), proto.ErrNotEnoughFunds.Error())
+}
+
+func filterRepairCandidates(candidates []types.PublicKey, prices map[types.PublicKey]types.Currency, minShards int, log *zap.Logger) []types.PublicKey {
+	if len(candidates) <= maxRepairRaceCandidates {
+		return candidates
+	}
+	if minShards > maxRepairRaceCandidates {
+		log.Debug("repair_cheap_filter_skipped: minShards exceeds the cheap-race cap, racing full candidate set",
+			zap.Int("minShards", minShards),
+			zap.Int("maxCandidates", maxRepairRaceCandidates),
+			zap.Int("available", len(candidates)))
+		return candidates
+	}
+
+	costOf := func(hk types.PublicKey) types.Currency {
+		if p, ok := prices[hk]; ok {
+			return p
+		}
+		return types.MaxCurrency
+	}
+
+	sorted := append([]types.PublicKey(nil), candidates...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return costOf(sorted[i]).Cmp(costOf(sorted[j])) < 0
+	})
+	cheapest := sorted[:maxRepairRaceCandidates]
+
+	log.Debug("repair_cheap_filter_applied",
+		zap.Int("available", len(sorted)),
+		zap.Int("selected", len(cheapest)),
+		zap.Stringer("selectedMin", costOf(cheapest[0])),
+		zap.Stringer("selectedMedian", costOf(cheapest[len(cheapest)/2])),
+		zap.Stringer("selectedMax", costOf(cheapest[len(cheapest)-1])),
+		zap.Stringer("availableMedian", costOf(sorted[len(sorted)/2])),
+		zap.Stringer("availableMax", costOf(sorted[len(sorted)-1])))
+	return cheapest
 }

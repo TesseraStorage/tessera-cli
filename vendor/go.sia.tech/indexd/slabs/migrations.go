@@ -14,80 +14,71 @@ import (
 	"golang.org/x/crypto/chacha20"
 )
 
-// migrationSlabsPerWorker is the number of unhealthy slabs fetched per
-// migration worker when batching migrations, ensuring the workers don't finish
-// their work before the next batch is ready. It is shared by the local
-// migration loop and remote migration workers.
 const migrationSlabsPerWorker = 10
 
-// MigrationState holds the hosts, contracts, and chain state needed to
-// determine which sectors of a slab require migration and which hosts can
-// receive them. It is shipped to remote nodes alongside a batch of unhealthy
-// slabs so they can make the same decisions the local migration loop makes.
+var recoveryFailedReason = fmt.Sprintf("failed to recover the slab's shards for %d days", int(RecoveryWindow/(24*time.Hour)))
+
 type MigrationState struct {
 	Height              uint64                            `json:"height"`
 	HealthyContracts    []contracttypes.Contract          `json:"healthyContracts"`
 	Hosts               []hosts.Host                      `json:"hosts"`
 	MaintenanceSettings contracttypes.MaintenanceSettings `json:"maintenanceSettings"`
-	// MinHostDistanceKm is the primary node's minimum distance between hosts
-	// storing sectors of the same slab, so remote nodes apply the same
-	// placement policy.
+
 	MinHostDistanceKm float64 `json:"minHostDistanceKm"`
+
+	FamilyFilterEnabled bool `json:"familyFilterEnabled"`
+
+	PrimaryHosts map[types.PublicKey]bool `json:"primaryHosts,omitempty"`
+
+	SlabAccount map[SlabID][]int64 `json:"slabAccount,omitempty"`
+
+	AccountFamily map[int64]map[types.PublicKey]bool `json:"accountFamily,omitempty"`
+
+	OwnerLookupFailed bool `json:"ownerLookupFailed,omitempty"`
+}
+
+type FamilyDecision struct {
+	Applied bool
+
+	HasAccount bool
+
+	AccountIDs []int64
+
+	FamilySize int
+
+	Need, Have  int
+	FamilyShort bool
 }
 
 type (
-	// Migrator performs the network-heavy part of a slab migration: it recovers
-	// a slab's missing shards from hosts and uploads the re-encrypted shards to
-	// new hosts. It holds only what recovery and upload require and is used both
-	// by the SlabManager (full node) and directly by remote migration workers.
-	// It trusts the candidate hosts it is given — they were vetted when the
-	// migration was prepared.
 	Migrator struct {
 		hosts               HostClient
 		migrationAccountKey types.PrivateKey
 		shardTimeout        time.Duration
 
-		// recoveryChunkSize is the size of the segment-aligned byte range
-		// requested from each host during slab recovery. Smaller chunks
-		// spread a recovery across more hosts (more parallel pipes) at the
-		// cost of more RPCs. Must be a multiple of proto.LeafSize.
 		recoveryChunkSize int
 
 		log *zap.Logger
 	}
 
-	// MigrationBatch is a batch of unhealthy slabs together with the migration
-	// state a remote node needs to determine which of their sectors to migrate
-	// and which hosts can receive them. A NextCursor of 0 means there are no
-	// more unhealthy slabs. State is only populated when the batch's page had
-	// claimable slabs: a batch with an empty Slabs list may carry a zero
-	// State, so consumers must not act on it.
 	MigrationBatch struct {
 		Slabs      []Slab         `json:"slabs"`
 		State      MigrationState `json:"state"`
 		NextCursor int64          `json:"nextCursor"`
 	}
 
-	// MigrationResult is the outcome of migrating a single slab, reported back
-	// by a remote node for the primary to persist.
 	MigrationResult struct {
 		SlabID   SlabID  `json:"slabID"`
 		Migrated []Shard `json:"migrated"`
 		Lost     []Shard `json:"lost"`
-		// Recovered reports whether the slab's shards were successfully
-		// recovered. If false, the repair state is left untouched.
+
 		Recovered bool `json:"recovered"`
-		// Success reports whether every required sector was migrated. Only
-		// meaningful when Recovered is true.
+
 		Success bool `json:"success"`
 	}
 )
 
-// fetchMigrationState fetches everything needed to decide which of a slab's
-// sectors to migrate and where: all unblocked hosts with active contracts, the
-// healthy contracts, maintenance settings, chain height, and the configured
-// minimum host distance.
-func (m *SlabManager) fetchMigrationState() (state MigrationState, err error) {
+func (m *SlabManager) fetchMigrationState(ctx context.Context, slabIDs []SlabID) (state MigrationState, err error) {
 	state.MinHostDistanceKm = m.minHostDistanceKm
 	const batchSize = 500
 	for offset := 0; ; offset += batchSize {
@@ -104,24 +95,64 @@ func (m *SlabManager) fetchMigrationState() (state MigrationState, err error) {
 		}
 	}
 
-	// fetch healthy contracts
 	state.HealthyContracts, err = m.cm.HealthyContracts()
 	if err != nil {
 		return state, fmt.Errorf("failed to fetch healthy contracts: %w", err)
 	}
 
-	// fetch maintenance settings
 	state.MaintenanceSettings, err = m.store.MaintenanceSettings()
 	if err != nil {
 		return state, fmt.Errorf("failed to fetch maintenance settings: %w", err)
 	}
 
-	// fetch chain height
 	tip, err := m.store.Tip()
 	if err != nil {
 		return state, fmt.Errorf("failed to fetch consensus tip: %w", err)
 	}
 	state.Height = tip.Height
+
+	log := m.log.Named("migrations")
+	if m.primaryHosts != nil && len(slabIDs) > 0 {
+		state.FamilyFilterEnabled = true
+
+		primary, perr := m.primaryHosts(ctx)
+		if perr != nil {
+			log.Error("repair-family filter FAILING CLOSED for this batch: failed to fetch primary host set; treating primary set as EMPTY", zap.Error(perr))
+			primary = map[types.PublicKey]bool{}
+		}
+
+		owners, oerr := m.store.SlabAccounts(slabIDs)
+		if oerr != nil {
+			log.Error("repair-family filter FAILING CLOSED for this batch: failed to fetch slab owners; every slab treated as family-restricted with an empty family", zap.Error(oerr))
+			owners = nil
+			state.OwnerLookupFailed = true
+		}
+
+		accountIDs := make(map[int64]struct{})
+		for _, ids := range owners {
+			for _, id := range ids {
+				accountIDs[id] = struct{}{}
+			}
+		}
+		ids := make([]int64, 0, len(accountIDs))
+		for id := range accountIDs {
+			ids = append(ids, id)
+		}
+
+		var families map[int64]map[types.PublicKey]bool
+		if len(ids) > 0 {
+			var ferr error
+			families, ferr = m.store.AccountFamilyHosts(ids)
+			if ferr != nil {
+				log.Error("repair-family filter FAILING CLOSED for this batch: failed to fetch account family hosts; treating family as EMPTY", zap.Error(ferr))
+				families = map[int64]map[types.PublicKey]bool{}
+			}
+		}
+
+		state.PrimaryHosts = primary
+		state.SlabAccount = owners
+		state.AccountFamily = families
+	}
 	return state, nil
 }
 
@@ -131,33 +162,37 @@ func (m *SlabManager) migrateSlab(ctx context.Context, slabID SlabID, state Migr
 		log.Error("failed to fetch slab", zap.Error(err))
 		return
 	}
-	if res, attempted := m.migrator.MigrateSlab(ctx, slab, state); attempted {
-		m.applyMigrationResult(res, log)
+	res, attempted := m.migrator.MigrateSlab(ctx, slab, state)
+	if !attempted {
+
+		if err := m.store.ReleaseSlabRepairClaim(slabID); err != nil {
+			log.Error("failed to release unrepaired slab claim", zap.Error(err))
+		}
+		return
 	}
+	m.applyMigrationResult(res, log)
 }
 
-// A MigratorOption configures an optional Migrator setting.
+func (m *SlabManager) RepairSlabNow(ctx context.Context, id SlabID) error {
+	state, err := m.fetchMigrationState(ctx, []SlabID{id})
+	if err != nil {
+		return err
+	}
+	m.migrateSlab(ctx, id, state, m.log.Named("repair").With(zap.Stringer("slab", id)))
+	return nil
+}
+
 type MigratorOption func(*Migrator)
 
-// WithRecoveryChunkSize sets the size of the segment-aligned byte range
-// requested from each host during slab recovery. Smaller chunks spread a
-// recovery across more hosts at the cost of more RPCs. The value is clamped
-// to [proto.LeafSize, proto.SectorSize] and rounded down to a multiple of
-// proto.LeafSize when used. The default is 1 MiB.
 func WithRecoveryChunkSize(size int) MigratorOption {
 	return func(m *Migrator) {
 		if size <= 0 {
-			panic("recovery chunk size must be positive") // developer error
+			panic("recovery chunk size must be positive")
 		}
 		m.recoveryChunkSize = size
 	}
 }
 
-// NewMigrator creates a Migrator that recovers a slab's shards from hosts and
-// uploads the re-encrypted shards to new hosts. It is what a remote migration
-// worker runs directly (a remote node fetches batches of unhealthy slabs from
-// the primary, migrates them via MigrateSlab and reports the results back);
-// the full SlabManager uses one internally.
 func NewMigrator(hosts HostClient, migrationAccount types.PrivateKey, log *zap.Logger, opts ...MigratorOption) *Migrator {
 	if log == nil {
 		log = zap.NewNop()
@@ -175,34 +210,12 @@ func NewMigrator(hosts HostClient, migrationAccount types.PrivateKey, log *zap.L
 	return m
 }
 
-// repairSequenceStamper is implemented by a HostClient decorator that can
-// stamp the current repair sequence onto subsequent RPCs. The repairmeter
-// package's decorator satisfies it.
 type repairSequenceStamper interface {
 	SetSequenceForSlab(SlabID, string)
 }
 
-// executeMigration recovers the required shards of a slab, re-encrypts them and
-// uploads them to the candidate hosts. The migrated and lost (root, host) pairs
-// are returned for the caller to persist. A non-nil error indicates recovery
-// failed, in which case the slab's repair state should be left untouched; lost
-// is still populated so the caller can persist any sectors discovered lost
-// during the failed recovery.
-func (m *Migrator) executeMigration(ctx context.Context, slab Slab, targets []migrationTarget, candidates []types.PublicKey, log *zap.Logger) (migrated, lost []Shard, downloadElapsed, uploadElapsed time.Duration, err error) {
-	// COST ATTRIBUTION (Tessera addition, reporting only). Stamp a sequence id so every priced RPC
-	// performed below -- the ~10 egressing hosts in recoverShards plus the 1 ingressing host in
-	// uploadShards -- groups into ONE repair. Without this the rows exist but cannot be aggregated
-	// into "what did repairing one shard cost", which is the only question worth asking of them.
-	//
-	// Cause set: a repair sequence can contain shards with DIFFERENT causes (lost, bad_host,
-	// bad_contract) sharing the same egress RPCs (Reed-Solomon reconstructs every required shard
-	// from the same host reads at once -- see
-	// .hermes/plans/2026-08-23_repair-events-cause-column.md §2). So the meter is stamped with
-	// every DISTINCT cause among this sequence's targets, comma-joined, never a single
-	// arbitrarily-picked value.
-	//
-	// No-op unless the HostClient was wrapped with repairmeter.WithRepairRecorder, so stock
-	// operation is untouched.
+func (m *Migrator) executeMigration(ctx context.Context, slab Slab, targets []migrationTarget, candidates []types.PublicKey, hostCosts map[types.PublicKey]types.Currency, log *zap.Logger) (migrated, lost []Shard, downloadElapsed, uploadElapsed time.Duration, err error) {
+
 	if stamper, ok := m.hosts.(repairSequenceStamper); ok {
 		seen := make(map[repairCause]bool, len(targets))
 		var causes []string
@@ -215,7 +228,6 @@ func (m *Migrator) executeMigration(ctx context.Context, slab Slab, targets []mi
 		stamper.SetSequenceForSlab(slab.ID, strings.Join(causes, ","))
 	}
 
-	// indicate what shards are required
 	indices := make([]int, len(targets))
 	for i, t := range targets {
 		indices[i] = t.Index
@@ -225,18 +237,13 @@ func (m *Migrator) executeMigration(ctx context.Context, slab Slab, targets []mi
 		required[i] = true
 	}
 
-	// recover the required shards by downloading segment-aligned chunks spread
-	// across all available hosts and reconstructing them in plaintext.
-	// note: timeouts are set within recoverShards to avoid timing
-	// out the database
 	downloadStart := time.Now()
-	shards, lost, err := m.recoverShards(ctx, slab, required, log.Named("recover"))
+	shards, lost, err := m.recoverShards(ctx, slab, required, hostCosts, log.Named("recover"))
 	downloadElapsed = time.Since(downloadStart)
 	if err != nil {
 		return nil, lost, downloadElapsed, 0, err
 	}
 
-	// re-encrypt the recovered shards for upload
 	nonce := make([]byte, 24)
 	for i, req := range required {
 		if !req {
@@ -249,10 +256,17 @@ func (m *Migrator) executeMigration(ctx context.Context, slab Slab, targets []mi
 		c.XORKeyStream(shards[i], shards[i])
 	}
 
-	// migrate the shards
-	// note: timeouts are set within uploadShards to avoid timing out the database
+	priority := make([]int, len(shards))
+	for i := range priority {
+		priority[i] = 1
+	}
+	for _, t := range targets {
+		if t.Cause == causeLost || t.Cause == causeBadHost {
+			priority[t.Index] = 0
+		}
+	}
 	uploadStart := time.Now()
-	migrated, err = m.uploadShards(ctx, slab, shards, candidates, log.Named("migrate"))
+	migrated, err = m.uploadShards(ctx, slab, shards, candidates, priority, log.Named("migrate"))
 	uploadElapsed = time.Since(uploadStart)
 	if err != nil {
 		log.Warn("failed to upload migrated shards",
@@ -263,15 +277,9 @@ func (m *Migrator) executeMigration(ctx context.Context, slab Slab, targets []mi
 	return migrated, lost, downloadElapsed, uploadElapsed, nil
 }
 
-// applyMigrationResult persists the outcome of migrating a single slab: it
-// records lost sectors, the new locations of migrated sectors and updates the
-// slab's repair state. It is shared by the local migration loop and the remote
-// result-reporting endpoint. All failures are logged; the returned error
-// reports store failures only, so a stale result (e.g. a sector that no
-// longer needs migrating) is not an error.
 func (m *SlabManager) applyMigrationResult(res MigrationResult, log *zap.Logger) error {
 	var errs []error
-	// group lost sectors by host so each host is marked in a single call
+
 	if len(res.Lost) > 0 {
 		lostByHost := make(map[types.PublicKey][]types.Hash256)
 		for _, s := range res.Lost {
@@ -285,16 +293,22 @@ func (m *SlabManager) applyMigrationResult(res MigrationResult, log *zap.Logger)
 		}
 	}
 
-	// if recovery failed, leave the repair state untouched so the slab is
-	// retried without incurring a repair-failure backoff.
 	if !res.Recovered {
+		if _, err := m.store.RecordFailedSlabRecovery(res.SlabID, recoveryFailedReason); errors.Is(err, ErrSlabNotFound) {
+			log.Debug("unrecovered slab no longer exists", zap.Error(err))
+		} else if err != nil {
+			log.Error("failed to record failed slab recovery", zap.Error(err))
+			errs = append(errs, fmt.Errorf("failed to record failed slab recovery: %w", err))
+		}
+		if err := m.store.MarkSlabRepaired(res.SlabID, false); errors.Is(err, ErrSlabNotFound) {
+			log.Debug("unrecovered slab no longer exists", zap.Error(err))
+		} else if err != nil {
+			log.Error("failed to apply repair backoff", zap.Error(err))
+			errs = append(errs, fmt.Errorf("failed to apply repair backoff: %w", err))
+		}
 		return errors.Join(errs...)
 	}
 
-	// a migrated sector only counts as repaired once its new location is
-	// persisted; a store failure or no-op here must not mark the slab
-	// successfully repaired or the uploaded sector is orphaned and the slab's
-	// failure counter is reset even though it still needs repair.
 	persisted := 0
 	for _, s := range res.Migrated {
 		if migrated, err := m.store.MigrateSector(s.Root, s.HostKey); err != nil {
@@ -302,22 +316,31 @@ func (m *SlabManager) applyMigrationResult(res MigrationResult, log *zap.Logger)
 			errs = append(errs, fmt.Errorf("failed to record migrated sector: %w", err))
 			continue
 		} else if !migrated {
-			// the sector or the destination host no longer exists
+
 			log.Warn("migrated sector no longer applicable", zap.Stringer("root", s.Root), zap.Stringer("host", s.HostKey))
 			continue
 		}
 		persisted++
 	}
 	if persisted > 0 {
-		// record the slab got migrated so object events get updated
+
 		if err := m.store.RecordSlabMigrated(res.SlabID); err != nil {
 			log.Debug("failed to record slab migration", zap.Error(err))
 		}
+
+		if err := m.store.RefreshFundableSetCeilingFlagForSlab(res.SlabID); err != nil {
+			log.Warn("failed to refresh fundable-set ceiling flag after migration", zap.Stringer("slab", res.SlabID), zap.Error(err))
+		}
 	}
-	success := res.Success && persisted == len(res.Migrated)
-	if err := m.store.MarkSlabRepaired(res.SlabID, success); errors.Is(err, ErrSlabNotFound) {
-		// the slab was deleted after the migration was prepared; staleness,
-		// not a store failure
+
+	if !res.Success || persisted != len(res.Migrated) {
+		if err := m.store.ReleaseSlabRepairClaim(res.SlabID); err != nil {
+			errs = append(errs, fmt.Errorf("failed to release slab repair claim: %w", err))
+		}
+		return errors.Join(errs...)
+	}
+	if err := m.store.MarkSlabRepaired(res.SlabID, true); errors.Is(err, ErrSlabNotFound) {
+
 		log.Debug("repaired slab no longer exists", zap.Error(err))
 	} else if err != nil {
 		log.Error("failed to mark slab repaired", zap.Error(err))
@@ -326,12 +349,15 @@ func (m *SlabManager) applyMigrationResult(res MigrationResult, log *zap.Logger)
 	return errors.Join(errs...)
 }
 
-// PrepareMigrationBatch selects a batch of unhealthy slabs and bundles them
-// with the migration state a remote node needs to migrate them, mirroring the
-// decisions the local migration loop makes. The batch's cursor is passed to
-// the next call to continue paging; a cursor of 0 means there are no more
-// unhealthy slabs.
-func (m *SlabManager) PrepareMigrationBatch(cursor int64, limit int) (MigrationBatch, error) {
+func (m *SlabManager) releaseRepairClaims(ids []SlabID, log *zap.Logger) {
+	for _, id := range ids {
+		if err := m.store.ReleaseSlabRepairClaim(id); err != nil {
+			log.Error("failed to release slab repair claim", zap.Stringer("slab", id), zap.Error(err))
+		}
+	}
+}
+
+func (m *SlabManager) PrepareMigrationBatch(ctx context.Context, cursor int64, limit int) (MigrationBatch, error) {
 	ids, nextCursor, err := m.store.UnhealthySlabs(cursor, limit)
 	if err != nil {
 		return MigrationBatch{}, fmt.Errorf("failed to fetch unhealthy slabs: %w", err)
@@ -339,8 +365,10 @@ func (m *SlabManager) PrepareMigrationBatch(cursor int64, limit int) (MigrationB
 		return MigrationBatch{NextCursor: nextCursor}, nil
 	}
 
-	state, err := m.fetchMigrationState()
+	state, err := m.fetchMigrationState(ctx, ids)
 	if err != nil {
+
+		m.releaseRepairClaims(ids, m.log.Named("migrations"))
 		return MigrationBatch{}, fmt.Errorf("failed to fetch migration state: %w", err)
 	}
 
@@ -349,10 +377,11 @@ func (m *SlabManager) PrepareMigrationBatch(cursor int64, limit int) (MigrationB
 	for _, id := range ids {
 		slab, err := m.store.Slab(id)
 		if err != nil {
-			// tolerate per-slab failures (e.g. the slab was pruned after being
-			// claimed) so one bad slab doesn't abort a batch of already-claimed
-			// slabs, mirroring the local migration loop.
+
 			log.Error("failed to fetch slab", zap.Stringer("slab", id), zap.Error(err))
+			if relErr := m.store.ReleaseSlabRepairClaim(id); relErr != nil {
+				log.Error("failed to release slab repair claim", zap.Error(relErr))
+			}
 			continue
 		}
 		batchSlabs = append(batchSlabs, slab)
@@ -365,14 +394,6 @@ func (m *SlabManager) PrepareMigrationBatch(cursor int64, limit int) (MigrationB
 	}, nil
 }
 
-// ApplyMigrationResults persists the outcomes of migrations reported by a
-// remote node. Per-result store failures are logged and skipped, matching the
-// local migration loop, but if every result in the batch failed to persist —
-// indicating a database problem rather than per-result staleness — an error
-// is returned so the reporting node fails its report and backs off. A
-// destination host that was blocked after the batch was prepared is not
-// re-validated here: the sector is recorded and the next health check
-// re-flags the slab, re-migrating it away at most one batch later.
 func (m *SlabManager) ApplyMigrationResults(results []MigrationResult) error {
 	log := m.log.Named("migrations")
 	failed := 0
@@ -389,24 +410,35 @@ func (m *SlabManager) ApplyMigrationResults(results []MigrationResult) error {
 	return nil
 }
 
-// MigrateSlab determines which of the slab's sectors require migration and
-// which hosts can receive them — the same decisions the local migration loop
-// makes — then performs the shard recovery and upload. It performs no store
-// writes; the returned result is persisted by the primary node. attempted
-// reports whether a migration was actually performed: a slab that needs no
-// migration or has no candidate hosts is skipped and its result must not be
-// applied.
+func hostCostMap(hs []hosts.Host) map[types.PublicKey]types.Currency {
+	m := make(map[types.PublicKey]types.Currency, len(hs))
+	for _, h := range hs {
+		m[h.PublicKey] = h.Settings.Prices.EgressPrice
+	}
+	return m
+}
+
 func (m *Migrator) MigrateSlab(ctx context.Context, slab Slab, state MigrationState) (res MigrationResult, attempted bool) {
 	res = MigrationResult{SlabID: slab.ID}
-	// a caller whose context is already dead gets no attempt: queued work
-	// drained during shutdown must not produce doomed results that would be
-	// recorded as failed repair attempts
+
 	if ctx.Err() != nil {
 		return res, false
 	}
 	log := m.log.With(zap.Stringer("slab", slab.ID))
 
-	targets, candidates := sectorsToMigrate(slab, state)
+	targets, candidates, decision := sectorsToMigrate(slab, state)
+
+	if decision.Applied {
+		if !decision.HasAccount {
+			log.Info("repair_no_account: slab has no owning account in account_slabs, candidate selection left unrestricted")
+		} else if decision.FamilyShort {
+			log.Warn("repair_family_short",
+				zap.Int64s("account", decision.AccountIDs),
+				zap.Int("need", decision.Need),
+				zap.Int("have", decision.Have),
+				zap.Int("familySize", decision.FamilySize))
+		}
+	}
 	if len(targets) == 0 {
 		log.Debug("tried to migrate slab but no indices require migration")
 		return res, false
@@ -420,7 +452,7 @@ func (m *Migrator) MigrateSlab(ctx context.Context, slab Slab, state MigrationSt
 	}
 	log = log.With(zap.Int("toMigrate", len(indices)), zap.Int("uploadCandidates", len(candidates)))
 
-	migrated, lost, downloadElapsed, uploadElapsed, err := m.executeMigration(ctx, slab, targets, candidates, log)
+	migrated, lost, downloadElapsed, uploadElapsed, err := m.executeMigration(ctx, slab, targets, candidates, hostCostMap(state.Hosts), log)
 	res.Migrated, res.Lost = migrated, lost
 	log = log.With(zap.Duration("downloadElapsed", downloadElapsed), zap.Duration("uploadElapsed", uploadElapsed), zap.Int("migrated", len(migrated)))
 	if err != nil {
@@ -439,43 +471,21 @@ func (m *Migrator) MigrateSlab(ctx context.Context, slab Slab, state MigrationSt
 	return res, true
 }
 
-// repairCause names why a sector needed migration. Computed once, at the only place the
-// decision is made (sectorsToMigrate below), so the reason is never re-derived or guessed
-// downstream. Tessera addition, reporting only -- see
-// .hermes/plans/2026-08-23_repair-events-cause-column.md.
 type repairCause string
 
 const (
-	causeLost        repairCause = "lost"         // sector.HostKey == nil
-	causeBadHost     repairCause = "bad_host"     // host failed IsGood()
-	causeBadContract repairCause = "bad_contract" // contract failed GoodForAppend
+	causeLost        repairCause = "lost"
+	causeBadHost     repairCause = "bad_host"
+	causeBadContract repairCause = "bad_contract"
 )
 
-// TODO (Skeen, 2026-08-27): if we ever actively invoke indexd's own migration machinery to mark a
-// host bad (causeBadHost, above) as OUR deliberate action -- rather than just observing it happen --
-// we need a companion mechanism so we don't wind up forming a NEW contract with that same host
-// later. indexd's own contract-formation path has no awareness of OUR reason for migrating a
-// host's sectors away; nothing here stops it from re-selecting that same host key on a subsequent
-// formation pass. Any future "mark for migration" action on our side must pair with an explicit,
-// durable exclusion (e.g. a blocklist keyed by host_key that contract formation consults), not just
-// the migration call itself.
-
-// migrationTarget pairs a sector index with why it needs migrating. sectorsToMigrate already
-// computes this distinction internally (three branches below); this type is what lets that
-// fact travel to the repair-cost recorder instead of being thrown away.
 type migrationTarget struct {
 	Index int
 	Cause repairCause
 }
 
-// sectorsToMigrate filters the sectors of a slab and returns the indices of the
-// sectors that require migration together with hosts that can be used to
-// migrate bad sectors to. These hosts are guaranteed to be at least
-// minHostDistance apart from each other and are returned in random order.
-// The subset of healthy contracts eligible for uploading migrated sectors is
-// derived by filtering with GoodForAppend.
-func sectorsToMigrate(slab Slab, state MigrationState) ([]migrationTarget, []types.PublicKey) {
-	// prepare a map of good hosts
+func sectorsToMigrate(slab Slab, state MigrationState) ([]migrationTarget, []types.PublicKey, FamilyDecision) {
+
 	hostsMap := make(map[types.PublicKey]hosts.Host)
 	for _, host := range state.Hosts {
 		if host.IsGood() {
@@ -483,8 +493,6 @@ func sectorsToMigrate(slab Slab, state MigrationState) ([]migrationTarget, []typ
 		}
 	}
 
-	// prepare a map of healthy contracts for sector health checks and track
-	// which hosts have migration eligible contracts for candidate selection
 	healthyContractMap := make(map[types.FileContractID]contracttypes.Contract)
 	hasAppendContract := make(map[types.PublicKey]struct{})
 	for _, contract := range state.HealthyContracts {
@@ -498,61 +506,77 @@ func sectorsToMigrate(slab Slab, state MigrationState) ([]migrationTarget, []typ
 		}
 	}
 
-	// keep track of hosts in a spaced set, ensuring we store sectors on hosts
-	// that are sufficiently far apart. We don't care if two good sectors on
-	// hosts that are too close to one another, but we don't want to migrate bad
-	// sectors to hosts that are too close to those same hosts
 	set := hosts.NewSpacedSet(state.MinHostDistanceKm)
 
-	// determine whether the sector needs to be migrated. That's the case if
-	// one of the following is true:
-	// - the sector is stored on a bad host
-	// - the sector is lost (host key is nil)
-	// - the sector is stored on a bad contract
 	var toMigrate []migrationTarget
 	for i, sector := range slab.Sectors {
 		if sector.HostKey == nil {
-			// sector is lost
+
 			toMigrate = append(toMigrate, migrationTarget{Index: i, Cause: causeLost})
 			continue
 		}
 
 		host, ok := hostsMap[*sector.HostKey]
 		if !ok {
-			// sector is on a bad host
+
 			toMigrate = append(toMigrate, migrationTarget{Index: i, Cause: causeBadHost})
 			continue
 		}
-		// prevent duplicate hosts
+
 		delete(hostsMap, *sector.HostKey)
 
 		if sector.ContractID != nil {
 			if _, ok := healthyContractMap[*sector.ContractID]; !ok {
-				// sector is on a bad contract
+
 				toMigrate = append(toMigrate, migrationTarget{Index: i, Cause: causeBadContract})
 				continue
 			}
 			delete(healthyContractMap, *sector.ContractID)
 		}
 
-		// sector will not be migrated. Remove it from the hosts map
-		// and add it to the spaced set.
 		set.Add(host)
 	}
+
+	decision := FamilyDecision{Applied: state.FamilyFilterEnabled, Need: len(toMigrate)}
+	if state.FamilyFilterEnabled {
+		accountIDs := state.SlabAccount[slab.ID]
+
+		decision.HasAccount = len(accountIDs) > 0 || state.OwnerLookupFailed
+		decision.AccountIDs = accountIDs
+		if decision.HasAccount {
+			family := make(map[types.PublicKey]bool)
+			for _, acc := range accountIDs {
+				for pk := range state.AccountFamily[acc] {
+					if state.PrimaryHosts[pk] {
+						family[pk] = true
+					}
+				}
+			}
+			decision.FamilySize = len(family)
+			for pk := range hostsMap {
+				if !family[pk] {
+					delete(hostsMap, pk)
+				}
+			}
+		}
+
+	}
+
 	var candidates []types.PublicKey
 	for _, host := range hostsMap {
 		if _, ok := hasAppendContract[host.PublicKey]; !ok {
-			// must have an appendable contract
+
 			continue
 		} else if !host.GoodForUpload() {
-			// must not be stuck and have storage left
+
 			continue
 		}
 
-		// must be sufficiently far apart
 		if set.Add(host) {
 			candidates = append(candidates, host.PublicKey)
 		}
 	}
-	return toMigrate, candidates
+	decision.Have = len(candidates)
+	decision.FamilyShort = decision.Applied && decision.HasAccount && decision.Have < decision.Need
+	return toMigrate, candidates, decision
 }

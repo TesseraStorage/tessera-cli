@@ -17,69 +17,47 @@ const (
 )
 
 var (
-	// ErrNotFound is returned by database operations that fail due to a host
-	// not being found.
 	ErrNotFound = errors.New("host not found")
 
-	// ErrInvalidSortField is returned when we don't support sorting by the
-	// requested field.
 	ErrInvalidSortField = errors.New("invalid sort field")
 
-	// ErrInvalidAddress is returned when a host import contains an invalid set
-	// of network addresses.
 	ErrInvalidAddress = errors.New("invalid host address")
 
-	// ErrInvalidHostKey is returned when a host import does not specify a
-	// public key.
 	ErrInvalidHostKey = errors.New("invalid host key")
 )
 var (
-	// DefaultHostsQueryOpts are the default options applied when querying hosts. By
-	// default no hosts are filtered out.
 	DefaultHostsQueryOpts = hostsQueryOpts{}
 
-	// DefaultUsabilitySettings are the default settings used to determine
-	// whether a host is usable or not. These settings are configured in the
-	// database as defaults when the global settings are initialized.
 	DefaultUsabilitySettings = UsabilitySettings{
-		MaxEgressPrice:     types.Siacoins(3000).Div64(oneTB),                       // 3000 SC / TB
-		MaxIngressPrice:    types.Siacoins(3000).Div64(oneTB),                       // 3000 SC / TB
-		MaxStoragePrice:    types.Siacoins(3000).Div64(oneTB).Div64(blocksPerMonth), // 3000 SC / TB / month
-		MinCollateral:      types.Siacoins(100).Div64(oneTB).Div64(blocksPerMonth),  // 100 SC / TB / month
+		MaxEgressPrice:     types.Siacoins(3000).Div64(oneTB),
+		MaxIngressPrice:    types.Siacoins(3000).Div64(oneTB),
+		MaxStoragePrice:    types.Siacoins(3000).Div64(oneTB).Div64(blocksPerMonth),
+		MinCollateral:      types.Siacoins(100).Div64(oneTB).Div64(blocksPerMonth),
 		MinProtocolVersion: rhp.ProtocolVersion502,
-		// TESSERA FORK: must match the hosts_collateral_target_bytes column
-		// default (1E12) or UsabilitySettings() round-trips unequal to this
-		// struct. 1E12 == upstream's former hardcoded `one_tb`.
+
 		CollateralTargetBytes: &defaultCollateralTargetBytes,
 	}
 
-	// defaultCollateralTargetBytes is 1 TB, matching the SQL column default and
-	// upstream's former hardcoded literal. Addressable so the field above can
-	// take its pointer.
 	defaultCollateralTargetBytes uint64 = 1e12
 )
 
 type (
-	// HostQueryOpt is a functional option for querying hosts.
 	HostQueryOpt func(*hostsQueryOpts)
 
-	// HostSortOpt specifies a sorting option for querying hosts.
 	HostSortOpt struct {
 		Field      string
 		Descending bool
 	}
 
 	hostsQueryOpts struct {
-		ActiveContracts *bool             // return hosts that have active contracts or not
-		Blocked         *bool             // return (un)blocked hosts
-		Usable          *bool             // return usable hosts
-		PublicKeys      []types.PublicKey // do not return hosts with public keys outside of this list
-		Sorting         []HostSortOpt     // return hosts sorted by the provided options
+		ActiveContracts *bool
+		Blocked         *bool
+		Usable          *bool
+		PublicKeys      []types.PublicKey
+		Sorting         []HostSortOpt
 	}
 )
 
-// WithSorting adds a sorting option to the host query. Multiple sorting options
-// can be provided and will be applied in the order they were added.
 func WithSorting(field string, descending bool) HostQueryOpt {
 	return func(opts *hostsQueryOpts) {
 		opts.Sorting = append(opts.Sorting, HostSortOpt{
@@ -89,32 +67,24 @@ func WithSorting(field string, descending bool) HostQueryOpt {
 	}
 }
 
-// WithUsable causes only usable or unusable hosts being returned depending on
-// whether 'usable' is true or false.
 func WithUsable(usable bool) HostQueryOpt {
 	return func(opts *hostsQueryOpts) {
 		opts.Usable = &usable
 	}
 }
 
-// WithBlocked causes only blocked or unblocked hosts being returned depending
-// on whether 'blocked' is true or false.
 func WithBlocked(blocked bool) HostQueryOpt {
 	return func(opts *hostsQueryOpts) {
 		opts.Blocked = &blocked
 	}
 }
 
-// WithActiveContracts causes only hosts with contracts in the provided state
-// being returned
 func WithActiveContracts(activeContracts bool) HostQueryOpt {
 	return func(opts *hostsQueryOpts) {
 		opts.ActiveContracts = &activeContracts
 	}
 }
 
-// WithPublicKeys limits the set of returned to hosts to those with a public
-// key in the provided slice.
 func WithPublicKeys(hks []types.PublicKey) HostQueryOpt {
 	return func(opts *hostsQueryOpts) {
 		opts.PublicKeys = hks
@@ -122,7 +92,6 @@ func WithPublicKeys(hks []types.PublicKey) HostQueryOpt {
 }
 
 type (
-	// Host is a host on the network.
 	Host struct {
 		PublicKey              types.PublicKey     `json:"publicKey"`
 		LastAnnouncement       time.Time           `json:"lastAnnouncement"`
@@ -144,18 +113,16 @@ type (
 		AccountFunding         types.Currency      `json:"accountFunding"`
 		TotalSpent             types.Currency      `json:"totalSpent"`
 		StuckSince             time.Time           `json:"stuckSince,omitempty"`
+		R1                     *int                `json:"r1,omitempty"`
+		R2                     *int                `json:"r2,omitempty"`
 	}
 )
 
-// HasPoolSupport reports whether the host supports RHP4 balance pools.
 func (h Host) HasPoolSupport() bool {
 	return h.Settings.ProtocolVersion.Cmp(rhp.ProtocolVersion510) >= 0
 }
 
 type (
-	// HostInfo is a subset of the Host struct that contains only the public
-	// key and addresses. It is used for listing usable hosts in the
-	// application API.
 	HostInfo struct {
 		PublicKey     types.PublicKey    `json:"publicKey"`
 		Addresses     []chain.NetAddress `json:"addresses"`
@@ -163,18 +130,16 @@ type (
 		Latitude      float64            `json:"latitude"`
 		Longitude     float64            `json:"longitude"`
 		GoodForUpload bool               `json:"goodForUpload"`
+		R1            *int               `json:"r1,omitempty"`
+		R2            *int               `json:"r2,omitempty"`
 	}
 
-	// StuckHost contains the public key of a stuck host and the time it
-	// became stuck.
 	StuckHost struct {
 		PublicKey       types.PublicKey `json:"publicKey"`
 		StuckSince      time.Time       `json:"stuckSince"`
 		UnpinnedSectors uint64          `json:"unpinnedSectors"`
 	}
 
-	// Usability represents a series of host checks that can be used to
-	// determine whether the host is usable or not.
 	Usability struct {
 		Uptime              bool `json:"uptime"`
 		MaxContractDuration bool `json:"maxContractDuration"`
@@ -194,62 +159,33 @@ type (
 		FreeSectorPrice bool `json:"freeSectorPrice"`
 	}
 
-	// UsabilitySettings contains the settings that are used to check if a host
-	// is usable.
 	UsabilitySettings struct {
-		// MaxEgressPrice is the maximum egress price in Hastings per byte that
-		// a host can charge before we consider the host bad.
 		MaxEgressPrice types.Currency `json:"maxEgressPrice"`
 
-		// MaxIngressPrice is the maximum ingress price in Hastings per byte that
-		// a host can charge before we consider the host bad.
 		MaxIngressPrice types.Currency `json:"maxIngressPrice"`
 
-		// MaxStoragePrice is the maximum storage price in Hastings per byte
-		// per block that a host can charge before we consider the host bad.
 		MaxStoragePrice types.Currency `json:"maxStoragePrice"`
 
-		// MinCollateral is the minimum collateral in Hastings per byte per
-		// block a host needs to allocate to be considered good in addition to a
-		// 2x minimum ratio between storage price and collateral.
-		// The minimum collateral protects us against hosts with a very low
-		// storage price not having incentive to keep our data stored while the
-		// ratio makes sure that a host burns more funds for losing data than
-		// the renter paid for storing it.
 		MinCollateral types.Currency `json:"minCollateral"`
 
-		// MinProtocolVersion is the minimum protocol version that a host must
-		// support to be considered good.
 		MinProtocolVersion proto4.ProtocolVersion `json:"minProtocolVersion"`
 
-		// CollateralTargetBytes is how much data per host the MaxCollateral
-		// usability check assumes we intend to store. A host passes only if
-		// max_collateral >= collateral * CollateralTargetBytes * period, i.e. if
-		// it can collateralise this much data for a whole contract period.
-		//
-		// TESSERA FORK (2026-08-16): upstream hardcoded this as `1E12` (1 TB)
-		// directly in the usability SQL, with no way to change it. See
-		// CONTEXT-INDEXD-FORKS.md. Defaults to 1E12, preserving upstream
-		// behaviour exactly; Tessera runs 20e9 to match the ~20 GB we actually
-		// place per contract. A pointer so an omitted field in a PUT does not
-		// silently reset a deliberately-chosen value to zero.
 		CollateralTargetBytes *uint64 `json:"collateralTargetBytes,omitempty"`
 	}
 )
 
-// IsGood returns true if the host is considered good for storing data.
 func (h *Host) IsGood() bool {
 	return h.Usability.Usable() && !h.Blocked
 }
 
-// GoodForUpload returns true if the host is good and can receive new sectors.
-// It mirrors the host-level checks of the store's good_for_upload predicate
-// except for the check on whether the host has a contract with capacity > size.
+func (h *Host) IsGoodForServicing() bool {
+	return h.Usability.UsableForServicing() && !h.Blocked
+}
+
 func (h *Host) GoodForUpload() bool {
 	return h.IsGood() && h.StuckSince.IsZero() && h.Settings.RemainingStorage > 0
 }
 
-// Location returns the geoip location of the host.
 func (h *Host) Location() geoip.Location {
 	return geoip.Location{
 		CountryCode: h.CountryCode,
@@ -258,7 +194,6 @@ func (h *Host) Location() geoip.Location {
 	}
 }
 
-// Location returns the geoip location of the host.
 func (hi *HostInfo) Location() geoip.Location {
 	return geoip.Location{
 		CountryCode: hi.CountryCode,
@@ -267,7 +202,6 @@ func (hi *HostInfo) Location() geoip.Location {
 	}
 }
 
-// GoodUsability is the usability struct indicating that all checks passed.
 var GoodUsability = Usability{
 	Uptime:              true,
 	MaxContractDuration: true,
@@ -287,12 +221,15 @@ var GoodUsability = Usability{
 	FreeSectorPrice: true,
 }
 
-// Usable returns true if all checks passed.
 func (u Usability) Usable() bool {
 	return u == GoodUsability
 }
 
-// FailedChecks returns a string representing all failed Usability checks.
+func (u Usability) UsableForServicing() bool {
+	u.AcceptingContracts = true
+	return u == GoodUsability
+}
+
 func (u Usability) FailedChecks() []string {
 	var reasons []string
 	if !u.Uptime {
@@ -338,4 +275,42 @@ func (u Usability) FailedChecks() []string {
 		reasons = append(reasons, "FreeSectorPrice")
 	}
 	return reasons
+}
+
+var termsReasons = map[string]bool{
+	"EgressPrice":         true,
+	"IngressPrice":        true,
+	"StoragePrice":        true,
+	"FreeSectorPrice":     true,
+	"ContractPrice":       true,
+	"Collateral":          true,
+	"MaxCollateral":       true,
+	"MaxContractDuration": true,
+	"AcceptingContracts":  true,
+	"PriceValidity":       true,
+}
+
+func IsTermsReason(reason string) bool { return termsReasons[reason] }
+
+func IsHealthReason(reason string) bool { return !IsTermsReason(reason) }
+
+func HasHealthFailure(reasons []string) bool {
+	for _, r := range reasons {
+		if IsHealthReason(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func HasOnlyTermsFailures(reasons []string) bool {
+	if len(reasons) == 0 {
+		return false
+	}
+	for _, r := range reasons {
+		if !IsTermsReason(r) {
+			return false
+		}
+	}
+	return true
 }

@@ -11,34 +11,25 @@ import (
 	"go.sia.tech/coreutils/rhp/v4"
 )
 
-// A ChainManager provides access to the current consensus state
-// and mempool.
 type ChainManager interface {
 	TipState() consensus.State
-	// V2TransactionSet returns the full transaction set and basis necessary
-	// for broadcasting a transaction. The transaction will be updated if
-	// the provided basis does not match the current tip. The transaction set
-	// includes the parents and the transaction itself in an order valid
-	// for broadcasting.
+
 	V2TransactionSet(basis types.ChainIndex, txn types.V2Transaction) (types.ChainIndex, []types.V2Transaction, error)
 }
 
 type (
-	// FormContractParams contains the parameters for forming a new contract.
 	FormContractParams struct {
 		HostKey     types.PublicKey
 		HostAddress types.Address
 		proto.RPCFormContractParams
 	}
 
-	// RefreshContractParams contains the parameters for refreshing an existing contract.
 	RefreshContractParams struct {
 		Contract   rhp.ContractRevision
 		Allowance  types.Currency
 		Collateral types.Currency
 	}
 
-	// RenewContractParams contains the parameters for renewing an existing contract.
 	RenewContractParams struct {
 		Contract    rhp.ContractRevision
 		Allowance   types.Currency
@@ -47,7 +38,6 @@ type (
 	}
 )
 
-// FormContract forms a new contract with the specified host.
 func (c *Client) FormContract(ctx context.Context, chain ChainManager, signer rhp.FormContractSigner, params FormContractParams) (result rhp.RPCFormContractResult, err error) {
 	done, err := c.tg.Add()
 	if err != nil {
@@ -66,7 +56,6 @@ func (c *Client) FormContract(ctx context.Context, chain ChainManager, signer rh
 	return
 }
 
-// RefreshContract refreshes an existing contract with the specified host.
 func (c *Client) RefreshContract(ctx context.Context, chain ChainManager, signer rhp.FormContractSigner, params RefreshContractParams) (result rhp.RPCRefreshContractResult, err error) {
 	done, err := c.tg.Add()
 	if err != nil {
@@ -92,7 +81,6 @@ func (c *Client) RefreshContract(ctx context.Context, chain ChainManager, signer
 	return
 }
 
-// RenewContract renews an existing contract with the specified host.
 func (c *Client) RenewContract(ctx context.Context, chain ChainManager, signer rhp.FormContractSigner, params RenewContractParams) (result rhp.RPCRenewContractResult, err error) {
 	done, err := c.tg.Add()
 	if err != nil {
@@ -119,8 +107,7 @@ func (c *Client) RenewContract(ctx context.Context, chain ChainManager, signer r
 	return
 }
 
-// LatestRevision fetches the latest revision of the specified contract from the host.
-func (c *Client) LatestRevision(ctx context.Context, hostKey types.PublicKey, contractID types.FileContractID) (resp proto.RPCLatestRevisionResponse, err error) {
+func (c *Client) LatestRevision(ctx context.Context, chain ChainManager, hostKey, renterKey types.PublicKey, contractID types.FileContractID) (resp proto.RPCLatestRevisionResponse, err error) {
 	done, err := c.tg.Add()
 	if err != nil {
 		return proto.RPCLatestRevisionResponse{}, err
@@ -128,13 +115,12 @@ func (c *Client) LatestRevision(ctx context.Context, hostKey types.PublicKey, co
 	defer done()
 
 	err = c.rpcFn(ctx, hostKey, func(ctx context.Context, transport rhp.TransportClient) error {
-		resp, err = rhp.RPCLatestRevision(ctx, transport, contractID)
+		resp, err = rhp.RPCLatestRevision(ctx, transport, chain.TipState(), renterKey, contractID)
 		return err
 	})
 	return
 }
 
-// SectorRoots fetches the sector roots from the contract on the host.
 func (c *Client) SectorRoots(ctx context.Context, signer rhp.ContractSigner, chain ChainManager, contract rhp.ContractRevision, offset, length uint64) (result rhp.RPCSectorRootsResult, err error) {
 	done, err := c.tg.Add()
 	if err != nil {
@@ -153,7 +139,6 @@ func (c *Client) SectorRoots(ctx context.Context, signer rhp.ContractSigner, cha
 	return
 }
 
-// FreeSectors frees the specified sectors from the contract on the host.
 func (c *Client) FreeSectors(ctx context.Context, signer rhp.ContractSigner, chain ChainManager, contract rhp.ContractRevision, indices []uint64) (result rhp.RPCFreeSectorsResult, err error) {
 	done, err := c.tg.Add()
 	if err != nil {
@@ -172,7 +157,6 @@ func (c *Client) FreeSectors(ctx context.Context, signer rhp.ContractSigner, cha
 	return
 }
 
-// AppendSectors appends sectors to the specified contract on the host.
 func (c *Client) AppendSectors(ctx context.Context, signer rhp.ContractSigner, chain ChainManager, revision rhp.ContractRevision, sectors []types.Hash256) (res rhp.RPCAppendSectorsResult, err error) {
 	done, err := c.tg.Add()
 	if err != nil {
@@ -202,12 +186,6 @@ func (c *Client) AppendSectors(ctx context.Context, signer rhp.ContractSigner, c
 	return
 }
 
-// ReplenishAccounts replenishes the specified accounts on the host using the
-// provided contract.
-//
-// The balance of each account will be topped up to the target balance and the
-// amount of funds added to each account will be returned in the result in the
-// same order as the provided accounts.
 func (c *Client) ReplenishAccounts(ctx context.Context, signer rhp.ContractSigner, chain ChainManager, params rhp.RPCReplenishAccountsParams) (result rhp.RPCReplenishAccountsResult, err error) {
 	done, err := c.tg.Add()
 	if err != nil {
@@ -222,7 +200,6 @@ func (c *Client) ReplenishAccounts(ctx context.Context, signer rhp.ContractSigne
 	return
 }
 
-// AttachPools attaches pools to accounts on the specified host.
 func (c *Client) AttachPools(ctx context.Context, hostKey types.PublicKey, inputs []rhp.PoolAttachInput, validity time.Duration) error {
 	done, err := c.tg.Add()
 	if err != nil {
@@ -235,8 +212,6 @@ func (c *Client) AttachPools(ctx context.Context, hostKey types.PublicKey, input
 	})
 }
 
-// ReplenishPools replenishes the specified pools on the host using the
-// provided contract.
 func (c *Client) ReplenishPools(ctx context.Context, signer rhp.ContractSigner, chain ChainManager, params rhp.RPCReplenishPoolsParams) (result rhp.RPCReplenishPoolsResult, err error) {
 	done, err := c.tg.Add()
 	if err != nil {

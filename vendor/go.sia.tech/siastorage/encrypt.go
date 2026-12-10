@@ -15,14 +15,12 @@ type rekeyStream struct {
 	key     []byte
 	c       *chacha20.Cipher
 	nonce   [24]byte
-	nonce64 uint64 // offset / maxBytesPerNonce
+	nonce64 uint64
 
 	counter uint64
 }
 
 const (
-	// maximum amount of data we can encrypt with a single nonce because
-	// counter is a uint32 and each tick is 64 bytes
 	maxBytesPerNonce = 64 * math.MaxUint32
 )
 
@@ -37,14 +35,11 @@ func (rs *rekeyStream) XORKeyStream(dst, src []byte) {
 		return
 	}
 
-	// counter overflow; xor remaining bytes, then increment nonce and xor again
 	rem := maxBytesPerNonce - (rs.counter - uint64(len(src)))
 	rs.c.XORKeyStream(dst[:rem], src[:rem])
 	src = src[rem:]
 	dst = dst[rem:]
 
-	// reset the counter and re-key with an incremented nonce. Only v0
-	// object-wide streams reach here; a v1 slab never spans a full nonce.
 	rs.counter = uint64(len(src))
 	rs.nonce64++
 	binary.LittleEndian.PutUint64(rs.nonce[16:], rs.nonce64)
@@ -85,15 +80,11 @@ func newV1CipherStream(dataKey, slabKey *[32]byte, offset uint64) *rekeyStream {
 	return newCipherStream(dataKey, nonce, offset)
 }
 
-// slabKeySource coordinates the random encryption keys used to encrypt both a
-// slab's object data and its individual shards.
 type slabKeySource struct {
 	mu   sync.Mutex
 	keys [][32]byte
 }
 
-// key returns the encryption key for the slab at slabIndex, generating any
-// missing keys on demand. It is safe for concurrent use.
 func (s *slabKeySource) key(slabIndex int) [32]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -104,9 +95,6 @@ func (s *slabKeySource) key(slabIndex int) [32]byte {
 	return s.keys[slabIndex]
 }
 
-// slabEncryptReader encrypts object data using each slab's key as the nonce on
-// the data key, so a slab can be overwritten without re-encrypting the whole
-// object or reusing a key.
 type slabEncryptReader struct {
 	r         io.Reader
 	dataKey   *[32]byte
@@ -117,8 +105,6 @@ type slabEncryptReader struct {
 	stream    cipher.Stream
 }
 
-// encryptV1 returns an io.Reader that encrypts r with dataKey, using the key
-// of each slab the data crosses as the nonce.
 func encryptV1(dataKey *[32]byte, r io.Reader, slabKeys *slabKeySource, slabSize, offset uint64) io.Reader {
 	return &slabEncryptReader{
 		r:         r,
