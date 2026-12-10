@@ -14,10 +14,10 @@ one static binary.
 ```bash
 curl -fsSL https://tessera.storage/install.sh | sh
 # same script, from the release: curl -fsSL https://github.com/TesseraStorage/tessera-cli/releases/latest/download/install.sh | sh
-# a specific version: ... | sh -s v1.21.0
+# a specific version: ... | sh -s v1.21.1
 ```
 
-Current release: **v1.21.0**. `tessera version` reports the git tag the release
+Current release: **v1.21.1**. `tessera version` reports the git tag the release
 workflow stamps into the binary. The same release also publishes `install.sh`
 and `install.ps1` (`https://github.com/TesseraStorage/tessera-cli/releases/latest/download/install.sh`),
 and lists both in its `SHA256SUMS`.
