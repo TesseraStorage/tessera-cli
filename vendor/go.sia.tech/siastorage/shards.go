@@ -5,7 +5,6 @@ import (
 	proto4 "go.sia.tech/core/rhp/v4"
 )
 
-// splitShards interleaves src across the data shards in LeafSize segments.
 func splitShards(dataShards [][]byte, src []byte) {
 	n := 0
 	for off := 0; n < len(src); off += proto4.LeafSize {
@@ -18,9 +17,6 @@ func splitShards(dataShards [][]byte, src []byte) {
 	}
 }
 
-// stripedJoin joins the striped data shards, writing them to dst. The first 'skip'
-// bytes of the recovered data are skipped, and len(dst) bytes are written in
-// total.
 func stripedJoin(dst []byte, dataShards [][]byte, skip int) error {
 	written, writeLen := 0, len(dst)
 	if writeLen > 0 && len(dataShards) == 0 {

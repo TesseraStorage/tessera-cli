@@ -15,24 +15,14 @@ import (
 	"lukechampine.com/frand"
 )
 
-// A SealedObject is an object that has been locked with an app key.
-// It can be safely serialized and shared, but cannot be used to access
-// the underlying data until it has been unlocked with the app key.
 type SealedObject struct {
 	slabs.SealedObject
 }
 
-// Open decrypts the SealedObject using the given app key and returns an
-// Object.
 func (so *SealedObject) Open(appKey types.PrivateKey) (Object, error) {
 	return objectFromSealedObject(so.SealedObject, appKey)
 }
 
-// An Object represents a collection of slabs that can be used to access
-// encrypted data. The master key is used to encrypt/decrypt the data and
-// metadata, and should be kept secret.
-//
-// It has no public fields to prevent accidental leakage of unencrypted data.
 type Object struct {
 	dataKey   []byte
 	slabs     []slabs.SlabSlice
@@ -41,22 +31,18 @@ type Object struct {
 	updatedAt time.Time
 }
 
-// ID returns the object's ID, which is a hash of its slabs.
 func (o *Object) ID() types.Hash256 {
 	return slabs.ObjectID(o.slabs)
 }
 
-// CreatedAt returns the time the object was created.
 func (o *Object) CreatedAt() time.Time {
 	return o.createdAt
 }
 
-// UpdatedAt returns the time the object was last updated.
 func (o *Object) UpdatedAt() time.Time {
 	return o.updatedAt
 }
 
-// Seal returns a SealedObject that can be safely serialized and shared.
 func (o *Object) Seal(appKey types.PrivateKey) SealedObject {
 	objectID := o.ID()
 
@@ -85,7 +71,6 @@ func (o *Object) Seal(appKey types.PrivateKey) SealedObject {
 	return so
 }
 
-// Size returns the total size of the object in bytes.
 func (o *Object) Size() uint64 {
 	var size uint64
 	for _, ss := range o.slabs {
@@ -94,34 +79,24 @@ func (o *Object) Size() uint64 {
 	return size
 }
 
-// UnsafeDataKey returns the key used to encrypt the object's data.
-//
-// The data key alone decrypts the object's data. Never store it in plaintext
-// and do not reuse it for new objects.
-//
-// Prefer sealing the object with [Object.Seal] instead.
 func (o *Object) UnsafeDataKey() [32]byte {
 	var key [32]byte
 	copy(key[:], o.dataKey)
 	return key
 }
 
-// Slabs returns a copy of the object's slabs.
 func (o *Object) Slabs() []slabs.SlabSlice {
 	return cloneSlabs(o.slabs)
 }
 
-// Metadata returns a copy of the object's metadata.
 func (o *Object) Metadata() json.RawMessage {
 	return slices.Clone(o.metadata)
 }
 
-// UpdateMetadata updates the object's metadata.
 func (o *Object) UpdateMetadata(meta json.RawMessage) {
 	o.metadata = slices.Clone(meta)
 }
 
-// NewEmptyObject creates a new Object to use in [Upload].
 func NewEmptyObject() Object {
 	now := time.Now()
 	return Object{
@@ -131,28 +106,6 @@ func NewEmptyObject() Object {
 	}
 }
 
-// NewUnsafeObject creates an Object from a data key and slabs. It can be used
-// together with [Object.UnsafeDataKey] and [Object.Slabs] to reconstruct an
-// object whose key and slabs were stored outside the indexer.
-//
-// This is useful for interoperability with systems such as IPFS or LBRY,
-// where an object's components are persisted separately and the object must
-// be reconstructed from them.
-//
-// Objects produced by [SDK.Upload] are guaranteed to be safe to reconstruct.
-// Others, not so much. Here be dragons.
-//
-// Invariants:
-//   - The data key must be the one that encrypted the slabs. A mismatched key
-//     fails silently: downloads succeed but return garbage.
-//   - Slab keys must never be reused. Reuse compromises encryption.
-//   - Each slab's version must match the version it was encrypted with. A
-//     mislabeled slab decrypts to garbage without error.
-//   - Each slab's offset and length must match how the data was encrypted:
-//     offset seeks the keystream, and slab order defines the object's byte
-//     stream. Wrong values silently corrupt or reorder the data.
-//
-// The returned object has empty metadata and sets CreatedAt/UpdatedAt to time.Now.
 func NewUnsafeObject(dataKey [32]byte, ss []slabs.SlabSlice) Object {
 	now := time.Now()
 	return Object{
@@ -163,8 +116,6 @@ func NewUnsafeObject(dataKey [32]byte, ss []slabs.SlabSlice) Object {
 	}
 }
 
-// ObjectEvent represents a change to an object. If the object was deleted,
-// Deleted is true and Object is nil.
 type ObjectEvent struct {
 	Key       types.Hash256
 	Deleted   bool
@@ -172,9 +123,6 @@ type ObjectEvent struct {
 	Object    *Object
 }
 
-// ObjectEvents returns object events from the indexer, starting from the
-// given cursor, up to the given limit. Unlike ListObjects, it preserves
-// deletion events.
 func (s *SDK) ObjectEvents(ctx context.Context, cursor slabs.Cursor, limit int) ([]ObjectEvent, error) {
 	raw, err := s.app.ListObjects(ctx, s.appKey, cursor, limit)
 	if err != nil {
@@ -199,7 +147,6 @@ func (s *SDK) ObjectEvents(ctx context.Context, cursor slabs.Cursor, limit int) 
 	return events, nil
 }
 
-// Object retrieves the object with the given key.
 func (s *SDK) Object(ctx context.Context, objectKey types.Hash256) (Object, error) {
 	lo, err := s.app.Object(ctx, s.appKey, objectKey)
 	if err != nil {
@@ -209,13 +156,6 @@ func (s *SDK) Object(ctx context.Context, objectKey types.Hash256) (Object, erro
 	return so.Open(s.appKey)
 }
 
-// CreateSharedObjectURL creates a URL that can be used to share the object
-// until the given time. The URL contains the encryption key required to decrypt
-// the object's data and metadata.
-//
-// Sharing the URL allows anyone with the URL to read the object's data
-// and metadata. They will not be able to modify the object or access any other
-// objects in the account.
 func (s *SDK) CreateSharedObjectURL(ctx context.Context, objectKey types.Hash256, validUntil time.Time) (string, error) {
 	obj, err := s.Object(ctx, objectKey)
 	if err != nil {
@@ -224,8 +164,6 @@ func (s *SDK) CreateSharedObjectURL(ctx context.Context, objectKey types.Hash256
 	return s.app.CreateSharedObjectURL(ctx, s.appKey, obj.ID(), obj.dataKey, validUntil)
 }
 
-// cloneSlabs returns a deep copy of the given slabs, cloning each slab's
-// sectors so the returned slabs share no backing arrays with the originals.
 func cloneSlabs(ss []slabs.SlabSlice) []slabs.SlabSlice {
 	cloned := slices.Clone(ss)
 	for i := range cloned {
@@ -234,21 +172,18 @@ func cloneSlabs(ss []slabs.SlabSlice) []slabs.SlabSlice {
 	return cloned
 }
 
-// dataKeyCipher derives the data key cipher from the app key and object ID.
 func dataKeyCipher(appKey types.PrivateKey, objectID types.Hash256) cipher.AEAD {
 	key := keys.Derive(appKey, objectID[:], []byte("dataKey"), 32)
 	cipher, _ := chacha20poly1305.NewX(key)
 	return cipher
 }
 
-// metadataKeyCipher derives the metadata key cipher from the app key and object ID.
 func metadataKeyCipher(appKey types.PrivateKey, objectID types.Hash256) cipher.AEAD {
 	key := keys.Derive(appKey, objectID[:], []byte("metadataKey"), 32)
 	cipher, _ := chacha20poly1305.NewX(key)
 	return cipher
 }
 
-// metadataCipher returns the cipher used to encrypt/decrypt metadata.
 func metadataCipher(metadataKey []byte) cipher.AEAD {
 	cipher, _ := chacha20poly1305.NewX(metadataKey)
 	return cipher
@@ -270,7 +205,6 @@ func unlockEncryptedMetadata(metadataKey, encryptedMeta []byte) (json.RawMessage
 	return metadata, nil
 }
 
-// objectFromSealedObject unlocks a SealedObject using the given app key.
 func objectFromSealedObject(so slabs.SealedObject, appKey types.PrivateKey) (Object, error) {
 	obj := Object{
 		slabs:     cloneSlabs(so.Slabs),

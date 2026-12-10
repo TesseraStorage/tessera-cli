@@ -17,46 +17,21 @@ import (
 )
 
 var (
-	// ErrBuilderConsumed is returned when a [Builder] method is called
-	// after the builder has already created an SDK. A builder is
-	// single-use; create a new one to start another connection.
 	ErrBuilderConsumed = errors.New("builder already consumed")
 
-	// ErrNoConnectionRequest is returned by [Builder.WaitForApproval]
-	// when called before [Builder.RequestConnection].
 	ErrNoConnectionRequest = errors.New("no connection request")
 
-	// ErrRequestExpired is returned by [Builder.WaitForApproval]
-	// when the connection request has expired.
 	ErrRequestExpired = errors.New("connection request expired")
 
-	// ErrNotApproved is returned by [Builder.Register] when called
-	// before [Builder.WaitForApproval] has successfully completed.
 	ErrNotApproved = errors.New("connection not approved")
 
-	// ErrUnauthorized is returned by [Builder.SDK] when the supplied
-	// app key is not authorized by the indexer.
 	ErrUnauthorized = errors.New("app key is not authorized")
 
-	// ErrUserRejected is returned by [Builder.WaitForApproval] when
-	// the user rejects the connection request.
 	ErrUserRejected = appclient.ErrUserRejected
 )
 
 type (
-	// AppMetadata contains metadata about an application.
-	// This metadata is provided during app registration
-	// and is used to identify the application to users.
 	AppMetadata struct {
-		// ID is a unique identifier for an application.
-		// It should be generated once and stay constant for
-		// the lifetime of the app.
-		//
-		// Changing it will invalidate any existing app keys
-		// and prevent access to associated data.
-		//
-		// It should be a randomly generated 32-byte value.
-		// You can use GenerateAppID to create a new app ID.
 		ID          types.Hash256
 		Name        string
 		Description string
@@ -66,11 +41,6 @@ type (
 	}
 )
 
-// A Builder helps connect an application to an indexer
-// and initialize an SDK instance.
-//
-// A Builder is single-use: once it has created an SDK, any further calls
-// on the same Builder return [ErrBuilderConsumed].
 type Builder struct {
 	ephemeralKey types.PrivateKey
 	client       *appclient.Client
@@ -81,15 +51,11 @@ type Builder struct {
 
 	consumed *atomic.Bool
 
-	// mock overrides — when set, SDK() bypasses auth and host
-	// discovery and uses these directly.
 	mockApp       appClient
 	mockHost      hostClient
 	mockHostCache *hostCache
 }
 
-// consume marks the builder as consumed, preventing further use. It returns
-// [ErrBuilderConsumed] if the builder has already been consumed.
 func (b *Builder) consume() error {
 	if !b.consumed.CompareAndSwap(false, true) {
 		return ErrBuilderConsumed
@@ -97,7 +63,6 @@ func (b *Builder) consume() error {
 	return nil
 }
 
-// checkConsumed returns [ErrBuilderConsumed] if the builder has already been consumed.
 func (b *Builder) checkConsumed() error {
 	if b.consumed.Load() {
 		return ErrBuilderConsumed
@@ -105,14 +70,6 @@ func (b *Builder) checkConsumed() error {
 	return nil
 }
 
-// WaitForApproval waits for the user to approve the app connection request.
-// The user must visit the response URL returned by [Builder.RequestConnection]
-// to approve the request. It blocks until the request is approved, denied, or
-// the context is cancelled.
-//
-// It returns [ErrUserRejected] if the user denied the request and
-// [ErrBuilderConsumed] if the builder has already created an SDK instance.
-// Callers can branch on these using [errors.Is].
 func (b *Builder) WaitForApproval(ctx context.Context) error {
 	if err := b.checkConsumed(); err != nil {
 		return err
@@ -151,16 +108,6 @@ func (b *Builder) WaitForApproval(ctx context.Context) error {
 	}
 }
 
-// Register derives an application key from a BIP-39 seed phrase and
-// registers it with the indexer.
-//
-// This key should be stored securely by the application and never
-// shared with anyone else. It can be regenerated using the same app
-// ID, user account, and seed phrase.
-//
-// It returns [ErrBuilderConsumed] if the builder has already created an SDK
-// instance and [ErrNotApproved] if [Builder.WaitForApproval] has not yet
-// returned successfully.
 func (b *Builder) Register(ctx context.Context, mnemonic string) (*SDK, error) {
 	if err := b.checkConsumed(); err != nil {
 		return nil, err
@@ -177,19 +124,11 @@ func (b *Builder) Register(ctx context.Context, mnemonic string) (*SDK, error) {
 		return nil, fmt.Errorf("failed to register app key: %w", err)
 	}
 
-	// prevent attempted re-use
 	b.registerResp = nil
 	clear(b.sharedSecret[:])
 	return b.SDK(appKey)
 }
 
-// RequestConnection sends a request to connect an application to the indexer.
-//
-// It returns a response URL that the user must visit to approve the request.
-// The app should display the response URL to the user.
-//
-// It returns [ErrBuilderConsumed] if the builder has already created an SDK
-// instance.
 func (b *Builder) RequestConnection(ctx context.Context) (string, error) {
 	if err := b.checkConsumed(); err != nil {
 		return "", err
@@ -202,12 +141,6 @@ func (b *Builder) RequestConnection(ctx context.Context) (string, error) {
 	return resp.ResponseURL, nil
 }
 
-// SDK creates a new SDK instance using the given application key. If the
-// key is not authorized, an error is returned.
-//
-// It returns [ErrBuilderConsumed] if the builder has already created an SDK
-// instance and [ErrUnauthorized] if the app key is not authorized by the
-// indexer.
 func (b *Builder) SDK(appKey types.PrivateKey, opts ...Option) (*SDK, error) {
 	if err := b.checkConsumed(); err != nil {
 		return nil, err
@@ -222,10 +155,7 @@ func (b *Builder) SDK(appKey types.PrivateKey, opts ...Option) (*SDK, error) {
 			app:        b.mockApp,
 			hosts:      b.mockHost,
 			hostsCache: b.mockHostCache,
-			// mock builds hand every download the SAME mock hostClient,
-			// ignoring the job-scoped store -- the mock records RPCs by
-			// pubkey/root, not by which Provider/store backs it. (Tessera
-			// fork, sonnet-packet-t-sdk-go-2026-09-27.)
+
 			newHosts: func(*hostCache) hostClient { return b.mockHost },
 			tg:       threadgroup.New(),
 			log:      zap.NewNop(),
@@ -263,10 +193,6 @@ func deriveAppKey(mnemonic string, appID types.Hash256, sharedSecret types.Hash2
 	return types.NewPrivateKeyFromSeed(buf), nil
 }
 
-// NewBuilder creates a new Builder for connecting applications to the indexer.
-//
-// A builder can only be used to create a single SDK instance. Methods called
-// on a builder that has already created an SDK return [ErrBuilderConsumed].
 func NewBuilder(indexerURL string, metadata AppMetadata) *Builder {
 	return &Builder{
 		ephemeralKey: types.GeneratePrivateKey(),
@@ -283,13 +209,11 @@ func NewBuilder(indexerURL string, metadata AppMetadata) *Builder {
 	}
 }
 
-// GenerateAppID generates a new random application ID.
 func GenerateAppID() (id types.Hash256) {
 	frand.Read(id[:])
 	return id
 }
 
-// NewSeedPhrase generates a new seed phrase.
 func NewSeedPhrase() string {
 	return wallet.NewSeedPhrase()
 }

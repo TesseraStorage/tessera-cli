@@ -50,6 +50,12 @@ type Config struct {
 	// best-effort and only ever prints; it never installs anything.
 	UpdateCheckDisabled bool `json:"update_check_disabled,omitempty"`
 
+	// HostHintsDisabled turns off the indexer's host hints for uploads and
+	// downloads (tessera config --host-hints off). Hints are on by default;
+	// TESSERA_HOST_HINTS=on|off overrides this for one command. See
+	// internal/hosthints.
+	HostHintsDisabled bool `json:"host_hints_disabled,omitempty"`
+
 	// BillingAPIURL is the moneyd API base (…/api/v1). BillingSession holds
 	// the tessera_session cookie for human logins; BillingAgentKey holds an
 	// agent's tsk_… bearer key. Both secrets live only in this 0600 file.

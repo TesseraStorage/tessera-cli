@@ -360,6 +360,7 @@ their own; this is only needed if it looks out of date.
 	"config": `Usage: {exe} config [--json]
        {exe} config --trash-retention <days>   (negative turns the trash off; 0 or more keeps it on)
        {exe} config --update-check on|off
+       {exe} config --host-hints on|off
        {exe} config --billing-url <url>
 
 Show or change this machine's settings (~/.tessera/config.json).
@@ -369,6 +370,12 @@ count toward storage, until 'tessera trash rm <path>' or 'tessera trash empty'.
 A positive --trash-retention is accepted for compatibility but does not make
 the trash expire. The trash list is kept on this machine
 (~/.tessera/trash.json); files trashed from another machine are not listed here.
+
+--host-hints on|off: uploads and downloads use the host hints the Tessera
+indexer publishes (on by default). Hosts that failed recently are still
+avoided first; hosts without a hint are chosen by measured throughput. Off uses
+the SDK's stock host choice. TESSERA_HOST_HINTS=on|off overrides the saved
+setting for one command.
 
 --version-retention and --default-jobs are accepted for compatibility; they
 only affect folder sync, which is not available yet.

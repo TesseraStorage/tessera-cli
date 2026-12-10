@@ -26,7 +26,6 @@ const (
 	defaultValidity = 10 * time.Minute
 )
 
-// Client is an HTTP client for the application API of the indexer.
 type Client struct {
 	baseURL string
 
@@ -37,26 +36,19 @@ type requestAppConnectionOptions struct {
 	preAuthorizedKey types.PrivateKey
 }
 
-// RequestAppConnectionOption configures an application connection request.
 type RequestAppConnectionOption func(*requestAppConnectionOptions)
 
-// WithPreAuthorizedKey authorizes a connection request without interactive
-// approval. The key is used only to sign the request and is not transmitted.
 func WithPreAuthorizedKey(key types.PrivateKey) RequestAppConnectionOption {
 	return func(opts *requestAppConnectionOptions) {
 		opts.preAuthorizedKey = key
 	}
 }
 
-// HTTPError is returned by the client when the server responds with a non-2xx
-// status code. Callers can use errors.As to inspect StatusCode and decide
-// whether to retry.
 type HTTPError struct {
 	StatusCode int
 	Body       string
 }
 
-// Error implements the error interface.
 func (e *HTTPError) Error() string {
 	msg := e.Body
 	if msg == "" {
@@ -68,18 +60,14 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, msg)
 }
 
-// Sign signs the request with the appropriate headers and returns the signed URL
-// and request body.
 func Sign(appKey types.PrivateKey, validUntil time.Time, method, endpointURL string, requestBuf []byte) (*url.URL, io.Reader, error) {
 	u, err := url.Parse(endpointURL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse URL: %w", err)
 	}
 
-	// prepare request hash
 	sigHash := RequestHash(method, u.Host, u.Path, validUntil, requestBuf)
 
-	// prepare query parameters
 	val := url.Values{}
 	val.Set(QueryParamValidUntil, fmt.Sprint(validUntil.Unix()))
 
@@ -89,7 +77,6 @@ func Sign(appKey types.PrivateKey, validUntil time.Time, method, endpointURL str
 	sig := appKey.SignHash(sigHash)
 	val.Set(QueryParamSignature, base64.URLEncoding.EncodeToString(sig[:]))
 
-	// merge query params
 	q := u.Query()
 	for k, v := range val {
 		for _, s := range v {
@@ -176,7 +163,6 @@ func (c *Client) signedRequestBinary(ctx context.Context, appKey types.PrivateKe
 	return d.Err()
 }
 
-// Hosts returns all usable hosts.
 func (c *Client) Hosts(ctx context.Context, appKey types.PrivateKey, opts ...api.URLQueryParameterOption) (hosts []hosts.HostInfo, err error) {
 	values := url.Values{}
 	for _, opt := range opts {
@@ -187,26 +173,20 @@ func (c *Client) Hosts(ctx context.Context, appKey types.PrivateKey, opts ...api
 	return
 }
 
-// PinSlabs pins slabs to the indexer.
 func (c *Client) PinSlabs(ctx context.Context, appKey types.PrivateKey, params ...slabs.SlabPinParams) (slabIDs []slabs.SlabID, err error) {
 	err = c.signedRequestJSON(ctx, appKey, http.MethodPost, "/slabs", params, &slabIDs)
 	return
 }
 
-// UnpinSlab unpins a slab from the indexer. A slab that is still referenced by
-// one of the account's objects can not be unpinned.
 func (c *Client) UnpinSlab(ctx context.Context, appKey types.PrivateKey, slabID slabs.SlabID) error {
 	return c.signedRequestJSON(ctx, appKey, http.MethodDelete, fmt.Sprintf("/slabs/%s", slabID), nil, nil)
 }
 
-// Slab retrieves a slab from the indexer by its ID.
 func (c *Client) Slab(ctx context.Context, appKey types.PrivateKey, slabID slabs.SlabID) (s slabs.PinnedSlab, err error) {
 	err = c.signedRequestBinary(ctx, appKey, http.MethodGet, fmt.Sprintf("/slabs/%s", slabID), nil, &s)
 	return
 }
 
-// PruneSlabs prunes all pinned slabs of a user not currently connected to an
-// object. Use api.WithBefore to override the default cutoff (72 hours ago).
 func (c *Client) PruneSlabs(ctx context.Context, appKey types.PrivateKey, opts ...api.URLQueryParameterOption) error {
 	values := url.Values{}
 	for _, opt := range opts {
@@ -219,8 +199,6 @@ func (c *Client) PruneSlabs(ctx context.Context, appKey types.PrivateKey, opts .
 	return c.signedRequestJSON(ctx, appKey, http.MethodPost, path, nil, nil)
 }
 
-// SlabIDs fetches the digests of slabs associated with the account. It supports
-// pagination through the provided options.
 func (c *Client) SlabIDs(ctx context.Context, appKey types.PrivateKey, opts ...api.URLQueryParameterOption) (resp []slabs.SlabID, err error) {
 	values := url.Values{}
 	for _, opt := range opts {
@@ -231,23 +209,16 @@ func (c *Client) SlabIDs(ctx context.Context, appKey types.PrivateKey, opts ...a
 	return
 }
 
-// Object retrieves the object with the given key for the given account.
 func (c *Client) Object(ctx context.Context, appKey types.PrivateKey, objectID types.Hash256) (resp slabs.SealedObject, err error) {
 	err = c.signedRequestJSON(ctx, appKey, http.MethodGet, fmt.Sprintf("/objects/%s", objectID), nil, &resp)
 	return
 }
 
-// ObjectHosts returns the current, post-repair set of hosts storing the
-// given object's slabs -- unfiltered by usability/goodForUpload. TESSERA
-// FORK addition (sonnet-packet-t-indexd-object-hosts-2026-09-27), mirrors
-// Object above.
 func (c *Client) ObjectHosts(ctx context.Context, appKey types.PrivateKey, objectID types.Hash256) (resp []hosts.HostInfo, err error) {
 	err = c.signedRequestJSON(ctx, appKey, http.MethodGet, fmt.Sprintf("/objects/%s/hosts", objectID), nil, &resp)
 	return
 }
 
-// ListObjects lists objects for the given account that were updated after the
-// the given 'after' time.
 func (c *Client) ListObjects(ctx context.Context, appKey types.PrivateKey, cursor slabs.Cursor, limit int) (resp []slabs.ObjectEvent, err error) {
 	values := url.Values{}
 	values.Set("limit", fmt.Sprintf("%d", limit))
@@ -258,42 +229,31 @@ func (c *Client) ListObjects(ctx context.Context, appKey types.PrivateKey, curso
 	return
 }
 
-// PinObject pins the object to the given account. If an object with
-// the given key exists for an account, it is overwritten.
 func (c *Client) PinObject(ctx context.Context, appKey types.PrivateKey, obj slabs.SealedObject) (err error) {
 	err = c.signedRequestJSON(ctx, appKey, http.MethodPost, "/objects", obj.PinRequest(), nil)
 	return
 }
 
-// DeleteObject deletes the object with the given key for the given account.
-// Slabs that were referenced by the object and are no longer referenced by any
-// of the account's objects are unpinned and queued for deletion.
 func (c *Client) DeleteObject(ctx context.Context, appKey types.PrivateKey, key types.Hash256) (err error) {
 	err = c.signedRequestJSON(ctx, appKey, http.MethodDelete, fmt.Sprintf("/objects/%s", key), nil, nil)
 	return
 }
 
-// Account retrieves the account of the current user.
 func (c *Client) Account(ctx context.Context, appKey types.PrivateKey) (resp AccountResponse, err error) {
 	err = c.signedRequestJSON(ctx, appKey, http.MethodGet, "/account", nil, &resp)
 	return
 }
 
-// AddSharingKey creates a sharing key for the account. The request must be
-// signed by the sharing key.
 func (c *Client) AddSharingKey(ctx context.Context, appKey types.PrivateKey, req sharing.KeyRequest) (key sharing.Key, err error) {
 	err = c.signedRequestJSON(ctx, appKey, http.MethodPost, "/sharing", req, &key)
 	return
 }
 
-// SharingKey retrieves one of the account's sharing keys by its public key.
 func (c *Client) SharingKey(ctx context.Context, appKey types.PrivateKey, publicKey types.PublicKey) (key sharing.Key, err error) {
 	err = c.signedRequestJSON(ctx, appKey, http.MethodGet, fmt.Sprintf("/sharing/%s", publicKey), nil, &key)
 	return
 }
 
-// SharingKeys lists the account's sharing keys. It supports pagination through
-// the provided options.
 func (c *Client) SharingKeys(ctx context.Context, appKey types.PrivateKey, opts ...api.URLQueryParameterOption) (keys []sharing.Key, err error) {
 	values := url.Values{}
 	for _, opt := range opts {
@@ -304,24 +264,18 @@ func (c *Client) SharingKeys(ctx context.Context, appKey types.PrivateKey, opts 
 	return
 }
 
-// DeleteSharingKey deletes one of the account's sharing keys.
 func (c *Client) DeleteSharingKey(ctx context.Context, appKey types.PrivateKey, publicKey types.PublicKey) error {
 	return c.signedRequestJSON(ctx, appKey, http.MethodDelete, fmt.Sprintf("/sharing/%s", publicKey), nil, nil)
 }
 
-// AddSharedObject attaches an object the account owns to one of its sharing
-// keys.
 func (c *Client) AddSharedObject(ctx context.Context, appKey types.PrivateKey, sharingKey types.PublicKey, req sharing.SharedObjectRequest) error {
 	return c.signedRequestJSON(ctx, appKey, http.MethodPost, fmt.Sprintf("/sharing/%s/objects", sharingKey), req, nil)
 }
 
-// DeleteSharedObject detaches an object from one of the account's sharing keys.
 func (c *Client) DeleteSharedObject(ctx context.Context, appKey types.PrivateKey, sharingKey types.PublicKey, objectKey types.Hash256) error {
 	return c.signedRequestJSON(ctx, appKey, http.MethodDelete, fmt.Sprintf("/sharing/%s/objects/%s", sharingKey, objectKey), nil, nil)
 }
 
-// SharingKeyObjects lists the objects attached to one of the account's sharing
-// keys. It supports pagination through the provided options.
 func (c *Client) SharingKeyObjects(ctx context.Context, appKey types.PrivateKey, sharingKey types.PublicKey, opts ...api.URLQueryParameterOption) (objects []slabs.SealedObject, err error) {
 	values := url.Values{}
 	for _, opt := range opts {
@@ -331,15 +285,11 @@ func (c *Client) SharingKeyObjects(ctx context.Context, appKey types.PrivateKey,
 	return
 }
 
-// SharedStats returns the sharing key's aggregate totals. The request is signed
-// with the sharing key's private key.
 func (c *Client) SharedStats(ctx context.Context, sharingKey types.PrivateKey) (stats sharing.KeyStats, err error) {
 	err = c.signedRequestJSON(ctx, sharingKey, http.MethodGet, "/shared", nil, &stats)
 	return
 }
 
-// SharedObjects lists the objects the sharing key grants access to. The request
-// is signed with the sharing key's private key.
 func (c *Client) SharedObjects(ctx context.Context, sharingKey types.PrivateKey, opts ...api.URLQueryParameterOption) (objects []slabs.SealedObject, err error) {
 	values := url.Values{}
 	for _, opt := range opts {
@@ -349,16 +299,11 @@ func (c *Client) SharedObjects(ctx context.Context, sharingKey types.PrivateKey,
 	return
 }
 
-// SharedObjectByID retrieves a single object the sharing key grants access to.
-// The request is signed with the sharing key's private key.
 func (c *Client) SharedObjectByID(ctx context.Context, sharingKey types.PrivateKey, objectKey types.Hash256) (obj slabs.SealedObject, err error) {
 	err = c.signedRequestJSON(ctx, sharingKey, http.MethodGet, fmt.Sprintf("/shared/objects/%s", objectKey), nil, &obj)
 	return
 }
 
-// SharedHosts lists usable hosts using the sharing key for authentication. Each
-// host includes an account token the recipient can use to pay for downloads
-// from that host.
 func (c *Client) SharedHosts(ctx context.Context, sharingKey types.PrivateKey, opts ...api.URLQueryParameterOption) (sharedHosts []SharedHost, err error) {
 	values := url.Values{}
 	for _, opt := range opts {
@@ -368,8 +313,6 @@ func (c *Client) SharedHosts(ctx context.Context, sharingKey types.PrivateKey, o
 	return
 }
 
-// CreateSharedObjectURL generates a signed URL for accessing the object with the given
-// key. The URL is valid until the specified validUntil time.
 func (c *Client) CreateSharedObjectURL(ctx context.Context, appKey types.PrivateKey, objectKey types.Hash256, masterKey []byte, validUntil time.Time) (string, error) {
 	u, _, err := Sign(appKey, validUntil, http.MethodGet, fmt.Sprintf("%s/objects/%s/shared", c.baseURL, objectKey), nil)
 	if err != nil {
@@ -379,7 +322,6 @@ func (c *Client) CreateSharedObjectURL(ctx context.Context, appKey types.Private
 	return u.String(), nil
 }
 
-// SharedObject retrieves an object using the pre-signed URL.
 func (c *Client) SharedObject(ctx context.Context, sharedURL string) (slabs.SharedObject, []byte, error) {
 	u, err := url.Parse(sharedURL)
 	if err != nil {
@@ -416,7 +358,6 @@ func (c *Client) SharedObject(ctx context.Context, sharedURL string) (slabs.Shar
 	return obj, encryptionKey, err
 }
 
-// RequestAppConnection requests an application connection to the indexer.
 func (c *Client) RequestAppConnection(ctx context.Context, ephemeralKey types.PrivateKey, info Info, options ...RequestAppConnectionOption) (resp RegisterAppResponse, err error) {
 	var opts requestAppConnectionOptions
 	for _, option := range options {
@@ -453,8 +394,6 @@ func (c *Client) RequestAppConnection(ctx context.Context, ephemeralKey types.Pr
 	return
 }
 
-// RequestStatus checks if an auth request has been approved.
-// If the auth request is still pending, it returns false.
 func (c *Client) RequestStatus(ctx context.Context, ephemeralKey types.PrivateKey, statusURL string) (status AuthConnectStatusResponse, err error) {
 	u, _, err := Sign(ephemeralKey, time.Now().Add(c.validity), http.MethodGet, statusURL, nil)
 	if err != nil {
@@ -486,16 +425,12 @@ func (c *Client) RequestStatus(ctx context.Context, ephemeralKey types.PrivateKe
 	}
 }
 
-// RegisterApp registers the application with the indexer using the provided
-// app key and registration URL.
-//
-// The request must be signed with the ephemeral key
 func (c *Client) RegisterApp(ctx context.Context, registerURL string, ephemeralKey, appKey types.PrivateKey) error {
 	u, err := url.Parse(registerURL)
 	if err != nil {
 		return fmt.Errorf("failed to parse register URL: %w", err)
 	}
-	// extract request ID from path
+
 	pathPieces := strings.Split(u.Path, "/")
 	if len(pathPieces) != 5 || pathPieces[4] != "register" {
 		return fmt.Errorf("invalid register URL path: %s", u.Path)
@@ -519,8 +454,6 @@ func (c *Client) RegisterApp(ctx context.Context, registerURL string, ephemeralK
 	return err
 }
 
-// CheckAppAuth checks if the application is authenticated with the indexer.
-// It returns true if authenticated, false if not, and an error if the request fails.
 func (c *Client) CheckAppAuth(ctx context.Context, appKey types.PrivateKey) (bool, error) {
 	u, body, err := Sign(appKey, time.Now().Add(c.validity), http.MethodGet, fmt.Sprintf("%s/auth/check", c.baseURL), nil)
 	if err != nil {
@@ -538,9 +471,9 @@ func (c *Client) CheckAppAuth(ctx context.Context, appKey types.PrivateKey) (boo
 
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
-		return false, nil // not authenticated
+		return false, nil
 	case http.StatusNoContent:
-		return true, nil // authenticated
+		return true, nil
 	default:
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		if err != nil {
@@ -550,21 +483,14 @@ func (c *Client) CheckAppAuth(ctx context.Context, appKey types.PrivateKey) (boo
 	}
 }
 
-// ClientOption is a function that applies an option to the application API
-// client.
 type ClientOption func(client *Client)
 
-// WithValidity sets the validity period for the URLs signed by the application
-// API client.
 func WithValidity(validity time.Duration) ClientOption {
 	return func(client *Client) {
 		client.validity = validity
 	}
 }
 
-// NewClient creates a new AppClient that can be used to interact with the
-// application API of the indexer. The address should be the full URL to the
-// application API, including the scheme (e.g., "http://indexer.sia.tech").
 func NewClient(address string, opts ...ClientOption) *Client {
 	c := &Client{
 		baseURL:  address,

@@ -18,14 +18,11 @@ import (
 const (
 	radiusKm = 6371.0088
 
-	// maxMindCityDBURL is the URL to download the GeoLite2-City database from.
 	maxMindCityDBURL = "https://public.sia.tech/indexd/GeoLite2-City.mmdb.gz"
-	// maxMindCityDBFilename is the filename of the GeoLite2-City database.
+
 	maxMindCityDBFilename = "GeoLite2-City.mmdb"
 )
 
-// A Location represents an ISO 3166-1 A-2 country codes and an approximate
-// latitude/longitude.
 type Location struct {
 	CountryCode string `json:"countryCode"`
 
@@ -33,8 +30,6 @@ type Location struct {
 	Longitude float64 `json:"longitude"`
 }
 
-// HaversineDistanceKm returns the great-circle distance between the location and
-// the other location in kilometers.
 func (l Location) HaversineDistanceKm(other Location) float64 {
 	φ1 := l.Latitude * math.Pi / 180
 	φ2 := other.Latitude * math.Pi / 180
@@ -48,12 +43,9 @@ func (l Location) HaversineDistanceKm(other Location) float64 {
 	return radiusKm * c
 }
 
-// A Locator maps IP addresses to their location.
-// It is assumed that it implementations are thread-safe.
 type Locator interface {
-	// Close closes the Locator.
 	Close() error
-	// Locate maps IP addresses to a Location.
+
 	Locate(ip net.IP) (Location, error)
 }
 
@@ -63,7 +55,6 @@ type maxMindLocator struct {
 	db *geoip2.Reader
 }
 
-// Locate implements Locator.
 func (m *maxMindLocator) Locate(addr net.IP) (Location, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -79,14 +70,12 @@ func (m *maxMindLocator) Locate(addr net.IP) (Location, error) {
 	}, nil
 }
 
-// Close implements Locator.
 func (m *maxMindLocator) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.db.Close()
 }
 
-// downloadMaxMindDB downloads the GeoLite2-City database to the given path.
 func downloadMaxMindDB(path string) error {
 	resp, err := http.Get(maxMindCityDBURL)
 	if err != nil {
@@ -125,9 +114,6 @@ func downloadMaxMindDB(path string) error {
 	return nil
 }
 
-// NewMaxMindLocator returns a Locator that uses an underlying MaxMind
-// database. The dataDir is checked for a GeoLite2-City.mmdb file. If
-// one does not exist, it is downloaded from sia.tech.
 func NewMaxMindLocator(dataDir string, log *zap.Logger) (Locator, error) {
 	path := filepath.Join(dataDir, maxMindCityDBFilename)
 	if _, err := os.Stat(path); os.IsNotExist(err) {

@@ -20,7 +20,6 @@ func newHostCache() *hostCache {
 	}
 }
 
-// UsableHosts returns all cached hosts.
 func (s *hostCache) UsableHosts() ([]hosts.HostInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -32,7 +31,6 @@ func (s *hostCache) UsableHosts() ([]hosts.HostInfo, error) {
 	return hosts, nil
 }
 
-// Addresses returns the network addresses for the specified host.
 func (s *hostCache) Addresses(hk types.PublicKey) ([]chain.NetAddress, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -44,7 +42,6 @@ func (s *hostCache) Addresses(hk types.PublicKey) ([]chain.NetAddress, error) {
 	return host.Addresses, nil
 }
 
-// Usable returns whether the host is usable (i.e. cached).
 func (s *hostCache) Usable(hk types.PublicKey) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -53,23 +50,17 @@ func (s *hostCache) Usable(hk types.PublicKey) (bool, error) {
 	return exists, nil
 }
 
-// updateHosts replaces the cached hosts with the provided update and
-// returns hosts that should be warmed up, those hosts are new and good
-// for upload, or became good for upload.
 func (s *hostCache) updateHosts(update []hosts.HostInfo) []hosts.HostInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// collect existing hosts
 	existing := make(map[types.PublicKey]bool)
 	for hk, hi := range s.hosts {
 		existing[hk] = hi.GoodForUpload
 	}
 
-	// clear hosts
 	s.hosts = make(map[types.PublicKey]hosts.HostInfo)
 
-	// add new hosts and track which
 	var warmup []hosts.HostInfo
 	for _, hi := range update {
 		gfu, exists := existing[hi.PublicKey]

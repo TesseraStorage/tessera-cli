@@ -21,9 +21,6 @@ import (
 )
 
 type (
-	// SlabManager is responsible for managing slabs, including pinning them,
-	// checking their integrity on the network and migrating their sectors if
-	// necessary.
 	SlabManager struct {
 		healthCheckInterval       time.Duration
 		pruneDeletedSlabsInterval time.Duration
@@ -48,12 +45,12 @@ type (
 		store    Store
 		verifier *SectorVerifier
 
+		primaryHosts func(ctx context.Context) (map[types.PublicKey]bool, error)
+
 		tg  *threadgroup.ThreadGroup
 		log *zap.Logger
 	}
 
-	// AccountManager defines the SlabManager's dependencies on the account
-	// manager.
 	AccountManager interface {
 		DebitServiceAccount(hostKey types.PublicKey, account proto.Account, amount types.Currency) error
 		RegisterServiceAccount(account proto.Account)
@@ -61,15 +58,11 @@ type (
 		ServiceAccountBalance(hostKey types.PublicKey, account proto.Account) (types.Currency, error)
 	}
 
-	// ContractManager defines the SlabManager's dependencies on the contract
-	// manager.
 	ContractManager interface {
 		TriggerAccountRefill(ctx context.Context, hostKey types.PublicKey, account proto.Account) error
 		HealthyContracts() ([]contracttypes.Contract, error)
 	}
 
-	// A HostClient defines the minimal interface for interacting with hosts that
-	// the SlabManager requires.
 	HostClient interface {
 		AddFailedRPC(hostKey types.PublicKey)
 		AddTimedOutRPC(hostKey types.PublicKey, write bool, bytes uint64, elapsed time.Duration)
@@ -78,38 +71,20 @@ type (
 		ReadSector(ctx context.Context, accountKey types.PrivateKey, hostKey types.PublicKey, root types.Hash256, w io.Writer, offset, length uint64) (rhp.RPCReadSectorResult, error)
 
 		Prioritize([]types.PublicKey) []types.PublicKey
-		// ReadEstimate returns the expected time to read the given number
-		// of bytes based on the network-wide observed read throughput. It
-		// is used to size adaptive download racing.
+
 		ReadEstimate(bytes uint64) time.Duration
-		// PickWrite atomically selects the best write candidate and
-		// reserves an inflight slot. The release function MUST be called
-		// when the RPC completes; the picked host is removed from
-		// candidates and the shortened slice is returned as remaining.
+
 		PickWrite(candidates []types.PublicKey) (host types.PublicKey, release func(), remaining []types.PublicKey, ok bool)
-		// PickReads atomically sorts candidates and reserves inflight
-		// read slots on the top n hosts under a single lock hold;
-		// callers MUST call all returned releases. The sorted-by-score
-		// tail is returned as remaining so callers can re-pick from
-		// it (e.g. with n=1) and see fresh inflight state. When fewer
-		// than n usable hosts are available, picked is nil and the
-		// partial sorted list is returned as remaining.
+
 		PickReads(candidates []types.PublicKey, n int) (picked []types.PublicKey, releases []func(), remaining []types.PublicKey)
-		// TrackInflightRead increments the host's inflight read counter
-		// and returns a function that decrements it. Callers should hold
-		// it for the duration of the RPC so concurrent prioritize calls
-		// reflect current load.
+
 		TrackInflightRead(hostKey types.PublicKey) func()
 	}
 
-	// HostManager defines the minimal interface of HostManager functionality
-	// the SlabManager requires.
 	HostManager interface {
 		Usable(ctx context.Context, hostKey types.PublicKey) (bool, error)
 	}
 
-	// Store defines an interface to store and update slab related information
-	// in the database.
 	Store interface {
 		Hosts(offset, limit int, queryOpts ...hosts.HostQueryOpt) ([]hosts.Host, error)
 		HostsForIntegrityChecks(maxLastCheck time.Time, limit int) ([]types.PublicKey, error)
@@ -118,8 +93,14 @@ type (
 		MarkFailingSectorsLost(hostKey types.PublicKey, maxFailedIntegrityChecks uint) error
 		MarkSectorsLost(hostKey types.PublicKey, roots []types.Hash256) error
 		MarkSlabRepaired(slabID SlabID, success bool) error
+
+		RecordFailedSlabRecovery(slabID SlabID, reason string) (bool, error)
+
+		ReleaseSlabRepairClaim(slabID SlabID) error
 		MigrateSector(root types.Hash256, hostKey types.PublicKey) (bool, error)
 		RecordSlabMigrated(slabID SlabID) error
+
+		RefreshFundableSetCeilingFlagForSlab(slabID SlabID) error
 		PinSlabs(account proto.Account, nextIntegrityCheck time.Time, toPin ...SlabPinParams) ([]SlabID, error)
 		UnpinSlab(proto.Account, SlabID) error
 		RecordIntegrityCheck(success bool, nextCheck time.Time, hostKey types.PublicKey, roots []types.Hash256) error
@@ -133,18 +114,22 @@ type (
 		PruneSlabs(account proto.Account, cutoff time.Time) error
 		PruneDeletedSlabs(limit int) (int, error)
 
-		// Object methods
 		Object(account proto.Account, key types.Hash256) (SealedObject, error)
 		DeleteObject(account proto.Account, objectKey types.Hash256) error
+		PurgeAccountFiles(account proto.Account) (AccountPurge, error)
+		PurgeAccountFilesUserInitiated(account proto.Account) (AccountPurge, error)
 		PinObject(account proto.Account, obj PinObjectRequest) error
 		ListObjects(account proto.Account, cursor Cursor, limit int) ([]ObjectEvent, error)
-		SharedObject(key types.Hash256) (SharedObject, error)
+		SharedObject(account proto.Account, key types.Hash256) (SharedObject, error)
 
 		ObjectsForSlab(slabID SlabID) ([]SlabObject, error)
 		SectorStats() (SectorsStats, error)
+
+		SlabAccounts(slabIDs []SlabID) (map[SlabID][]int64, error)
+
+		AccountFamilyHosts(accountIDs []int64) (map[int64]map[types.PublicKey]bool, error)
 	}
 
-	// AlertsManager defines an interface to register alerts.
 	AlertsManager interface {
 		RegisterAlert(alert alerts.Alert) error
 		DismissAlerts(ids ...types.Hash256)
@@ -155,26 +140,20 @@ var (
 	alertLostSectorsID = alerts.RandomAlertID()
 )
 
-// An Option is a functional option for the SlabManager.
 type Option func(*SlabManager)
 
-// WithHealthCheckInterval sets the interval for health checks.
 func WithHealthCheckInterval(interval time.Duration) Option {
 	return func(m *SlabManager) {
 		m.healthCheckInterval = interval
 	}
 }
 
-// WithPruneDeletedSlabsInterval sets the interval at which the slab manager
-// prunes deleted slabs, removing those no longer pinned by any account along
-// with their orphaned sectors.
 func WithPruneDeletedSlabsInterval(interval time.Duration) Option {
 	return func(m *SlabManager) {
 		m.pruneDeletedSlabsInterval = interval
 	}
 }
 
-// WithIntegrityCheckIntervals sets the intervals for successful and failed integrity checks.
 func WithIntegrityCheckIntervals(success, failure time.Duration) Option {
 	return func(m *SlabManager) {
 		m.integrityCheckInterval = success
@@ -182,49 +161,24 @@ func WithIntegrityCheckIntervals(success, failure time.Duration) Option {
 	}
 }
 
-// WithNumIntegrityCheckGoroutines sets the number of hosts to check in
-// parallel during integrity checks. This directly impacts the number of
-// concurrent ReadSector RPCs performed when verifying sector integrity.
-//
-// The default is 50.
 func WithNumIntegrityCheckGoroutines(n int) Option {
 	return func(m *SlabManager) {
 		if n <= 0 {
-			panic("integrity check goroutines must be positive") // developer error
+			panic("integrity check goroutines must be positive")
 		}
 		m.numIntegrityCheckGoroutines = n
 	}
 }
 
-// WithNumMigrationGoroutines sets the number of slabs to migrate in parallel.
-// This directly impacts the number of concurrent downloads/uploads the contract
-// manager will perform when repairing slabs and the number of slabs held in
-// memory during repairs.
-//
-// The default is runtime.NumCPU().
 func WithNumMigrationGoroutines(size int) Option {
 	return func(m *SlabManager) {
 		if size <= 0 {
-			panic("migration batch size must be positive") // developer error
+			panic("migration batch size must be positive")
 		}
 		m.numMigrationGoroutines = size
 	}
 }
 
-// WithMigratorHostWrapper decorates the migrator's HostClient after the
-// migrator is constructed.
-//
-// TESSERA ADDITION — REPORTING ONLY, per Skeen's constraint on forking indexd: "not in a way that
-// changes it's actual operation, rather in a way that simply reports its actions to us for
-// recording/cost attribution."
-//
-// This wraps ONLY the migrator's HostClient, so client uploads/downloads are untouched. Repair had
-// been running unpriced (3,511 sectors already migrated) and is egress-dominated at ~10 egress + 1
-// ingress per repaired shard, making it the cost centre that decides RS 10+20 economics.
-//
-// Applied AFTER the migrator is constructed so the wrap cannot change how the migrator itself is
-// built. A nil wrapper leaves the client exactly as it was. repairmeter.WithRepairRecorder is the
-// wrapper the server passes: (func(hosts HostClient) HostClient).
 func WithMigratorHostWrapper(wrap func(HostClient) HostClient) Option {
 	return func(m *SlabManager) {
 		if wrap == nil || m.migrator == nil {
@@ -234,56 +188,49 @@ func WithMigratorHostWrapper(wrap func(HostClient) HostClient) Option {
 	}
 }
 
-// WithMigratorOption applies a MigratorOption to the SlabManager's migrator.
 func WithMigratorOption(opt MigratorOption) Option {
 	return func(m *SlabManager) {
 		opt(m.migrator)
 	}
 }
 
-// WithMinHostDistance sets the minimum distance between hosts used for storing
-// sectors of the same slab. The default is 10km, if set to 0, the distance
-// check is disabled.
+func WithPrimaryHostProvider(fn func(ctx context.Context) (map[types.PublicKey]bool, error)) Option {
+	return func(m *SlabManager) {
+		m.primaryHosts = fn
+	}
+}
+
 func WithMinHostDistance(km float64) Option {
 	return func(m *SlabManager) {
 		m.minHostDistanceKm = km
 	}
 }
 
-// WithIntegrityCheckTimeout sets the maximum time allowed for verifying all sectors
-// on a single host. The default is 5 minutes.
 func WithIntegrityCheckTimeout(d time.Duration) Option {
 	return func(m *SlabManager) {
 		if d <= 0 {
-			panic("integrity check timeout must be positive") // developer error
+			panic("integrity check timeout must be positive")
 		}
 		m.integrityCheckTimeout = d
 	}
 }
 
-// WithLogger sets the logger for the SlabManager.
 func WithLogger(l *zap.Logger) Option {
 	return func(m *SlabManager) {
 		m.log = l
 	}
 }
 
-// WithMigrations enables or disables the migration loop on a full node. The
-// default is enabled; set to false to outsource migrations to remote nodes.
 func WithMigrations(enabled bool) Option {
 	return func(m *SlabManager) {
 		m.runMigrations = enabled
 	}
 }
 
-// DeriveAccountKeys derives the migration and integrity service-account keys
-// the slab manager uses from a wallet key. All nodes (primary and remote) must
-// derive them identically so the host-side accounts line up.
 func DeriveAccountKeys(walletKey types.PrivateKey) (migration, integrity types.PrivateKey) {
 	return keys.DerivePrivateKey(walletKey, "migration"), keys.DerivePrivateKey(walletKey, "integrity")
 }
 
-// NewManager creates a new slab manager.
 func NewManager(am AccountManager, cm ContractManager, hm HostManager, store Store, hosts HostClient, alerter AlertsManager, migrationAccount, integrityAccount types.PrivateKey, opts ...Option) (*SlabManager, error) {
 	sm := newSlabManager(am, cm, hm, store, hosts, alerter, migrationAccount, integrityAccount, opts...)
 
@@ -330,7 +277,6 @@ func newSlabManager(am AccountManager, cm ContractManager, hm HostManager, store
 		opt(m)
 	}
 
-	// propagate the resolved logger to the migrator
 	m.migrator.log = m.log.Named("migrations")
 
 	m.verifier = NewSectorVerifier(am, hosts, integrityAccount, m.log)
@@ -338,14 +284,11 @@ func newSlabManager(am AccountManager, cm ContractManager, hm HostManager, store
 	return m
 }
 
-// Close closes the manager.
 func (m *SlabManager) Close() error {
 	m.tg.Stop()
 	return nil
 }
 
-// ObjectsForSlab returns all (account, object key) pairs for objects that
-// reference the given slab.
 func (m *SlabManager) ObjectsForSlab(slabID SlabID) ([]SlabObject, error) {
 	return m.store.ObjectsForSlab(slabID)
 }
@@ -358,13 +301,11 @@ func (m *SlabManager) initServiceAccounts(migrationAccount, integrityAccount typ
 		{"slab migrations", migrationAccount},
 		{"data integrity checks", integrityAccount},
 	} {
-		// ensure account is registered with the AccountManager
+
 		m.am.RegisterServiceAccount(proto.Account(acc.key))
 	}
 }
 
-// maintenanceLoop performs any background tasks that the slab manager needs to
-// perform on slabs
 func (m *SlabManager) maintenanceLoop(ctx context.Context) {
 	var wg sync.WaitGroup
 	launch := func(descr string, interval time.Duration, task func(context.Context) error) {
@@ -385,7 +326,6 @@ func (m *SlabManager) maintenanceLoop(ctx context.Context) {
 		})
 	}
 
-	// register lost sectors alerts on startup
 	m.registerLostSectorsAlert()
 	launch("integrity checks", m.healthCheckInterval, m.performIntegrityChecks)
 	launch("prune deleted slabs", m.pruneDeletedSlabsInterval, m.performPruneDeletedSlabs)
@@ -395,8 +335,6 @@ func (m *SlabManager) maintenanceLoop(ctx context.Context) {
 	wg.Wait()
 }
 
-// performPruneDeletedSlabs prunes deleted slabs, removing those no longer pinned
-// by any account along with their orphaned sectors.
 func (m *SlabManager) performPruneDeletedSlabs(ctx context.Context) error {
 	start := time.Now()
 	log := m.log.Named("prune")
@@ -439,7 +377,6 @@ func (m *SlabManager) performIntegrityChecks(ctx context.Context) error {
 	logger := m.log.Named("integrity")
 	logger.Debug("starting integrity checks", zap.Time("start", start))
 
-	// start a worker pool that pulls hosts from a channel
 	hostCh := make(chan types.PublicKey, m.numIntegrityCheckGoroutines)
 	var wg sync.WaitGroup
 	for range m.numIntegrityCheckGoroutines {
@@ -450,7 +387,6 @@ func (m *SlabManager) performIntegrityChecks(ctx context.Context) error {
 		})
 	}
 
-	// fetch hosts and feed them to the workers
 	const batchSize = 100
 	for {
 		batch, err := m.store.HostsForIntegrityChecks(start, batchSize)
@@ -487,8 +423,6 @@ func (m *SlabManager) performSlabMigrations(ctx context.Context) error {
 	log := m.log.Named("migrations")
 	log.Debug("starting slab migrations")
 
-	// to make sure the workers don't finish their work before we have another
-	// batch ready, we fetch a multiple of the number of workers each time.
 	slabBatchSize := migrationSlabsPerWorker * m.numMigrationGoroutines
 
 	type migrationJob struct {
@@ -505,9 +439,6 @@ func (m *SlabManager) performSlabMigrations(ctx context.Context) error {
 		})
 	}
 
-	// fetch unhealthy slabs and feed them to the workers in a separate
-	// goroutine so the slow UnhealthySlabs / fetchMigrationState calls
-	// happen in parallel with worker processing rather than blocking it.
 	producerErrCh := make(chan error, 1)
 	go func() {
 		defer close(slabCh)
@@ -522,25 +453,26 @@ func (m *SlabManager) performSlabMigrations(ctx context.Context) error {
 			}
 			log.Debug("fetched batch of unhealthy slabs", zap.Int("batchSize", len(batch)), zap.Int64("cursor", cursor), zap.Int64("nextCursor", nextCursor), zap.Duration("elapsed", time.Since(fetchStart)))
 
-			// update the state for every batch
 			stateStart := time.Now()
-			state, err := m.fetchMigrationState()
+			state, err := m.fetchMigrationState(ctx, batch)
 			if err != nil {
+				m.releaseRepairClaims(batch, log)
 				producerErrCh <- err
 				return
 			}
 			log.Debug("fetched migration state", zap.Duration("elapsed", time.Since(stateStart)))
 
-			for _, id := range batch {
+			for i, id := range batch {
 				select {
 				case slabCh <- migrationJob{id: id, state: state}:
 				case <-ctx.Done():
 					log.Debug("migration interrupted by context cancellation")
+
+					m.releaseRepairClaims(batch[i:], log)
 					return
 				}
 			}
 
-			// if the next cursor is 0 it means we're through all unhealthy slabs
 			if nextCursor == 0 {
 				log.Debug("no more unhealthy slabs to migrate")
 				return

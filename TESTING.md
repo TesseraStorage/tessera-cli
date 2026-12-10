@@ -67,19 +67,29 @@ never the production default.
 
 ## 2. Vendored Sia forks (no checkouts, no network)
 
-The CLI depends on two local Sia forks, wired in `go.mod` with absolute
+The CLI depends on two Tessera forks of Sia modules, wired in `go.mod` with
 `replace` directives:
 
 ```go
-replace go.sia.tech/siastorage => /root/siastorage-fork
-replace go.sia.tech/indexd => /root/tessera
+replace go.sia.tech/indexd => github.com/TesseraStorage/tessera-indexd <pseudo-version>
+replace go.sia.tech/siastorage => ../siastorage
 ```
+
+- `indexd` is pinned to a merged commit of the **private**
+  `TesseraStorage/tessera-indexd` repository (the pseudo-version names it).
+- `siastorage` is a checkout of the **private** siastorage fork placed next to
+  this repository as `../siastorage`. The current `vendor/` was produced from
+  siastorage commit `93ded74c9c88a98ec25354bc0d2da7d32bee8800`; update this
+  line whenever `vendor/` is regenerated from a different commit.
 
 Both are required together. A dependency's own `replace` directives are
 ignored, and the `siastorage` fork calls `appClient.ObjectHosts`, which exists
-only in the local `indexd` fork; with only one replace the build does not
-compile. The generated `vendor/` tree is committed, so CI and anyone without
-the checkouts builds and tests with:
+only in the `indexd` fork; with only one replace the build does not compile.
+
+**Building from source is vendor-only.** The generated `vendor/` tree is
+committed, so CI and anyone without access to the private forks builds and
+tests with the module mode Go picks by default when `vendor/` exists, or
+explicitly:
 
 ```bash
 go vet -mod=vendor ./...
@@ -87,8 +97,10 @@ go test -mod=vendor ./...
 go build -mod=vendor .
 ```
 
-`-mod=vendor` reads only `vendor/`; the absolute paths above never need to
-exist on a build runner (they do not exist on GitHub Actions).
+`-mod=vendor` reads only `vendor/`; neither fork needs to be reachable on a
+build runner. Anything that resolves the module graph (`go mod tidy`,
+`go get`, `-mod=mod`, `go install github.com/TesseraStorage/tessera-cli@...`)
+needs both private forks and fails without them; that is expected.
 
 CI runs the same gates: the test job does `go vet -mod=vendor ./...` and
 `go test -mod=vendor ./...`, and the build matrix cross-compiles all six
@@ -110,31 +122,31 @@ GOOS=windows GOARCH=arm64 go build -mod=vendor -o /tmp/tessera-windows-arm64.exe
 
 ### Re-vendoring after a fork change
 
-Whenever either fork changes, refresh the committed tree from a clean fork
-checkout:
+Whenever either fork changes, bump the pin in `go.mod` (the `indexd`
+pseudo-version, or the `../siastorage` checkout's commit) and run, from the
+repository root with access to both private repositories:
 
 ```bash
-# The fork keeps an ignored 62 MB GeoLite2-City.mmdb in its package
-# directory; move it out first so `go mod vendor` does not copy it.
-mv /root/siastorage-fork/GeoLite2-City.mmdb /tmp/
-cd /root/tessera-cli
-go mod vendor
-mv /tmp/GeoLite2-City.mmdb /root/siastorage-fork/
+scripts/vendor.sh
 git add go.mod go.sum vendor
 ```
 
-`vendor/` should be ≈ 27 MB and contain no `*.mmdb` file. `go mod tidy` (and
-anything else that resolves the module graph) requires **both** fork checkouts
-to exist at the replace paths above; a missing checkout fails with an error
-naming the path.
+`scripts/vendor.sh` runs `go mod tidy` and `go mod vendor`, then
+`scripts/vendorclean/main.go`, which removes the internal working notes the
+two forks carry in their comments (all comments except compiler directives),
+renames a few internal identifiers and log keys, and deletes Markdown,
+`*.mmdb` and declaration-free Go files under `vendor/go.sia.tech/{indexd,siastorage}`. Code is
+otherwise unchanged. Never hand-edit `vendor/`; CI runs
+`go run scripts/vendorclean/main.go -check` and fails if internal text is
+left. `vendor/` should be ≈ 39 MB (apparent size).
 
 ### If the replaces are dropped
 
 Dropping either `replace` while `vendor/modules.txt` still records it makes
-every `-mod=vendor` command fail with `inconsistent vendoring`. There are only
-two consistent end states: keep both replaces and the vendored tree in
-lockstep, or publish both forks and pin pseudo-versions (out of scope for
-now).
+every `-mod=vendor` command fail with `inconsistent vendoring`. Keep the
+replaces and the vendored tree in lockstep; publishing both forks publicly and
+pinning their pseudo-versions would make source builds work for everyone, but
+the forks are private for now.
 
 ## 3. Test account
 

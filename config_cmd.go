@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/TesseraStorage/tessera-cli/internal/hosthints"
 )
 
 // Service identity. The launchd label is reverse-DNS because that is what
@@ -31,6 +33,7 @@ const maxDefaultJobs = 64
 //	tessera config --trash-retention -1
 //	tessera config --default-jobs 4
 //	tessera config --billing-url https://tessera.storage/api/v1
+//	tessera config --host-hints on|off
 func cmdConfig(args []string) {
 	cfg, err := loadConfig()
 	if err != nil {
@@ -94,6 +97,15 @@ func cmdConfig(args []string) {
 		changed = true
 	}
 
+	if v, ok := flagValue(args, "--host-hints"); ok {
+		on, valid := hosthints.Parse(v)
+		if !valid {
+			fatal("--host-hints expects on or off")
+		}
+		cfg.HostHintsDisabled = !on
+		changed = true
+	}
+
 	if changed {
 		if err := saveConfig(cfg); err != nil {
 			fatal("save config: %v", err)
@@ -118,6 +130,8 @@ func cmdConfig(args []string) {
 			"trash_retention_days":  cfg.TrashRetentionDays,
 			"default_jobs":          cfg.DefaultJobs,
 			"update_check":          !cfg.UpdateCheckDisabled,
+			"host_hints":            !cfg.HostHintsDisabled,
+			"host_hints_effective":  hosthints.Enabled(cfg.HostHintsDisabled, os.Getenv),
 			"sync_folders":          len(roots),
 			"trashed_items":         len(trash.Entries),
 		})
@@ -133,9 +147,11 @@ func cmdConfig(args []string) {
 	fmt.Println()
 	fmt.Printf("Trash:              %s\n", describeTrash(cfg.TrashRetentionDays))
 	fmt.Printf("Update check:       %s\n", describeUpdateCheck(cfg.UpdateCheckDisabled))
+	fmt.Printf("Host hints:         %s\n", describeHostHints(cfg.HostHintsDisabled, os.Getenv))
 	fmt.Println()
 	fmt.Println("Change with: tessera config --trash-retention -1   (turn the trash off)")
 	fmt.Println("             tessera config --update-check off")
+	fmt.Println("             tessera config --host-hints off")
 	fmt.Println("             tessera config --billing-url https://tessera.storage/api/v1")
 	fmt.Println()
 	fmt.Println("Ignore patterns for folder uploads live in .tesseraignore.")
@@ -190,6 +206,23 @@ func describeUpdateCheck(disabled bool) string {
 		return "off"
 	}
 	return "on (notice after each command when a newer release exists; never installs)"
+}
+
+// describeHostHints reports the saved host-hints setting and, when
+// TESSERA_HOST_HINTS overrides it for this process, the value in effect.
+func describeHostHints(disabled bool, getenv func(string) string) string {
+	saved := "on (uploads and downloads use the indexer's host hints)"
+	if disabled {
+		saved = "off"
+	}
+	if eff := hosthints.Enabled(disabled, getenv); eff == disabled {
+		state := "off"
+		if eff {
+			state = "on"
+		}
+		return fmt.Sprintf("%s; %s=%s overrides it: %s", saved, hosthints.EnvVar, getenv(hosthints.EnvVar), state)
+	}
+	return saved
 }
 
 // describeBillingSignIn reports how billing calls authenticate without ever

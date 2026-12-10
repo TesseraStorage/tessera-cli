@@ -217,6 +217,7 @@ func freshConfig(prev *Config) *Config {
 			cfg.BillingAPIURL = prev.BillingAPIURL
 		}
 		cfg.UpdateCheckDisabled = prev.UpdateCheckDisabled
+		cfg.HostHintsDisabled = prev.HostHintsDisabled
 		cfg.VersionRetention = prev.VersionRetention
 		cfg.TrashRetentionDays = prev.TrashRetentionDays
 		cfg.DefaultJobs = prev.DefaultJobs
