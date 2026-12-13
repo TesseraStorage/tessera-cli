@@ -82,7 +82,7 @@ replace go.sia.tech/siastorage => ../siastorage
   siastorage commit `93ded74c9c88a98ec25354bc0d2da7d32bee8800`. The upload host
   pool (cooldown, refetch, and the pin retry) matches
   `github.com/TesseraStorage/tessera-sdk-go` commit
-  `23e9fa4900ab41495437ed823b2ac6167428de7b`. The CLI keeps building that
+  `77de842eedae015b623c1cf33cfee105d406c919` (merged pull request 8). The CLI keeps building that
   vendored tree because it links the private indexd fork's `appclient`
   package. Update this note when that host-pool logic changes.
 

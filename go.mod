@@ -21,7 +21,7 @@ require (
 // use the committed vendor/ tree, so neither needs to be reachable; see
 // TESTING.md, section 2.
 // Upload host recovery matches github.com/TesseraStorage/tessera-sdk-go
-// 23e9fa4900ab41495437ed823b2ac6167428de7b. See TESTING.md.
+// 77de842eedae015b623c1cf33cfee105d406c919. See TESTING.md.
 replace go.sia.tech/siastorage => ../siastorage
 
 replace go.sia.tech/indexd => github.com/TesseraStorage/tessera-indexd v0.8.1-0.20261210132456-55a246653df6
