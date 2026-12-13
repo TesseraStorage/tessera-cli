@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 
 	"go.sia.tech/core/types"
@@ -31,7 +32,24 @@ func explainTransferError(cfg *Config, err error, upload bool) error {
 	if pe, ok := shortageAfterPaymentRequired(err); ok {
 		return pe
 	}
+	if err != nil && isFundsError(err) {
+		return fmt.Errorf("%w", &paymentRequiredError{
+			Reason: "insufficient_balance",
+			Detail: err.Error(),
+		})
+	}
 	return err
+}
+
+// isFundsError reports a terminal upload failure caused by host funds or
+// account balance, as distinct from a transient "no more hosts" shortage.
+func isFundsError(err error) bool {
+	s := strings.ToLower(err.Error())
+	if strings.Contains(s, "no more hosts") || strings.Contains(s, "not enough hosts") {
+		return false
+	}
+	return strings.Contains(s, "not enough funds") ||
+		(strings.Contains(s, "insufficient") && strings.Contains(s, "balance"))
 }
 
 // appKeyPublicHex returns the hex public key for a stored app key, or "" when

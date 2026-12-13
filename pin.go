@@ -9,12 +9,14 @@ import (
 	siastorage "go.sia.tech/siastorage"
 )
 
-// pinTimeout bounds the pinning step of an upload (the SDK's PinSlabs
-// batches plus the final PinObject request). Uploads run under a 6-hour
-// overall deadline; without a pin-specific bound a stuck pin request on a busy
-// server would sit silently for minutes. The server caps its own pin
-// transaction at the same 45s, so a healthy pin finishes well inside it.
+// pinTimeout bounds one pin request. The server caps its own pin transaction
+// at the same 45s, so a healthy pin finishes well inside it.
 const pinTimeout = 45 * time.Second
+
+// pinOutageBudget is extra time on top of the per-batch cap so the SDK can
+// retry the slab pin and the final object save through an indexd restart.
+// Autodeploys bounce indexd for a couple of minutes.
+const pinOutageBudget = 3 * time.Minute
 
 // pinSlabBatch mirrors the SDK's PinSlabs batch size (siastorage pinBatchSize).
 // Very large objects need several PinSlabs requests, so the bound is 45s per
@@ -22,13 +24,14 @@ const pinTimeout = 45 * time.Second
 const pinSlabBatch = 50
 
 // pinBudget returns the pin deadline for an object with the given number of
-// slabs: pinTimeout per PinSlabs batch, and never less than one pinTimeout.
+// slabs: pinTimeout per PinSlabs batch, plus pinOutageBudget for an indexer
+// restart, and never less than one pinTimeout plus that outage budget.
 func pinBudget(numSlabs int) time.Duration {
 	batches := (numSlabs + pinSlabBatch - 1) / pinSlabBatch
 	if batches < 1 {
 		batches = 1
 	}
-	return time.Duration(batches) * pinTimeout
+	return time.Duration(batches)*pinTimeout + pinOutageBudget
 }
 
 // pinContext derives the pin step's context from the upload context: it keeps

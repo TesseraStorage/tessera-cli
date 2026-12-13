@@ -91,23 +91,26 @@ type localFile struct {
 
 // Result summarises a sync run.
 type Result struct {
-	RootID     string    `json:"root_id"`
-	LocalPath  string    `json:"local_path"`
-	Remote     string    `json:"remote_prefix"`
-	Scanned    int       `json:"scanned"`
-	Adopted    int       `json:"adopted"`
-	Uploaded   int       `json:"uploaded"`
-	Downloaded int       `json:"downloaded"`
-	Deleted    int       `json:"deleted"`
-	Moved      int       `json:"moved,omitempty"`
-	Conflicts  int       `json:"conflicts"`
-	Skipped    int       `json:"skipped"`
-	BytesUp    int64     `json:"bytes_uploaded"`
-	BytesDown  int64     `json:"bytes_downloaded"`
-	Errors     []string  `json:"errors,omitempty"`
-	DryRun     bool      `json:"dry_run,omitempty"`
-	Started    time.Time `json:"started"`
-	Elapsed    string    `json:"elapsed"`
+	RootID     string   `json:"root_id"`
+	LocalPath  string   `json:"local_path"`
+	Remote     string   `json:"remote_prefix"`
+	Scanned    int      `json:"scanned"`
+	Adopted    int      `json:"adopted"`
+	Uploaded   int      `json:"uploaded"`
+	Downloaded int      `json:"downloaded"`
+	Deleted    int      `json:"deleted"`
+	Moved      int      `json:"moved,omitempty"`
+	Conflicts  int      `json:"conflicts"`
+	Skipped    int      `json:"skipped"`
+	BytesUp    int64    `json:"bytes_uploaded"`
+	BytesDown  int64    `json:"bytes_downloaded"`
+	Errors     []string `json:"errors,omitempty"`
+	// ShardFailures lists hosts dropped during uploads in this run.
+	// Empty runs omit the key.
+	ShardFailures []shardFailure `json:"shard_failures,omitempty"`
+	DryRun        bool           `json:"dry_run,omitempty"`
+	Started       time.Time      `json:"started"`
+	Elapsed       string         `json:"elapsed"`
 }
 
 // SyncOptions tunes a run.
@@ -801,6 +804,11 @@ func (e *SyncEngine) Apply(ctx context.Context, ops []Op) (*Result, error) {
 			msg := fmt.Sprintf("%s: %v", op.Path, explainSyncTransferError(err, op.Kind == OpUpload))
 			res.Errors = append(res.Errors, msg)
 			e.log("  error: %s", msg)
+		}
+	}
+	if e.rt != nil {
+		if fails := e.rt.shardFailures(); len(fails) > 0 {
+			res.ShardFailures = fails
 		}
 	}
 	res.Elapsed = time.Since(res.Started).Round(time.Millisecond).String()

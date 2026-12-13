@@ -165,6 +165,8 @@ var (
 	ErrNotEnoughShards = errors.New("not enough shards")
 
 	ErrNoMoreHosts = errors.New("no more hosts available")
+
+	ErrHostFunds = errors.New("not enough funds")
 )
 
 type sectorDownload struct {
@@ -581,7 +583,12 @@ func (s *SDK) PinObject(ctx context.Context, obj Object) error {
 	for i := 0; i < len(params); i += pinBatchSize {
 		end := min(i+pinBatchSize, len(params))
 
-		slabIDs, err := s.app.PinSlabs(ctx, s.appKey, params[i:end]...)
+		var slabIDs []slabs.SlabID
+		err := retryIndexer(ctx, func() error {
+			var err error
+			slabIDs, err = s.app.PinSlabs(ctx, s.appKey, params[i:end]...)
+			return err
+		})
 		if err != nil {
 			return fmt.Errorf("failed to pin slabs: %w", err)
 		}
@@ -593,7 +600,36 @@ func (s *SDK) PinObject(ctx context.Context, obj Object) error {
 		}
 	}
 
-	return s.app.PinObject(ctx, s.appKey, obj.Seal(s.appKey).SealedObject)
+	return retryIndexer(ctx, func() error {
+		return s.app.PinObject(ctx, s.appKey, obj.Seal(s.appKey).SealedObject)
+	})
+}
+
+func retryIndexer(ctx context.Context, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(pinRetryWindow)
+	delay := pinRetryBase
+	for {
+		err := fn()
+		if err == nil || !transientIndexerErr(ctx, err) {
+			return err
+		}
+		if !time.Now().Add(delay).Before(deadline) {
+			return err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if delay < 30*time.Second {
+			delay *= 2
+		}
+	}
 }
 
 const (
@@ -1051,6 +1087,12 @@ func WithRedundancy(dataShards, parityShards uint8) UploadOption {
 func WithUploadMaxBufferedSlabs(maxBufferedSlabs int) UploadOption {
 	return func(uo *uploadOption) {
 		uo.maxBufferedSlabs = maxBufferedSlabs
+	}
+}
+
+func WithUploadHostDropouts(fn func(HostDropout)) UploadOption {
+	return func(uo *uploadOption) {
+		uo.onHostDropout = fn
 	}
 }
 

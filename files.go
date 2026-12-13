@@ -194,6 +194,7 @@ func cmdUploadPath(src string, args []string) {
 	if fi.IsDir() {
 		err := uploadDir(ctx, rt, idx, src, asFlag)
 		if asJSON {
+			uploadResults.ShardFailures = rt.shardFailures()
 			emitUploadJSON(err)
 			if err == nil {
 				return
@@ -216,6 +217,7 @@ func cmdUploadPath(src string, args []string) {
 
 	err = uploadOneWithWall(ctx, rt, idx, src, remotePath, wallStart)
 	if asJSON {
+		uploadResults.ShardFailures = rt.shardFailures()
 		if err != nil {
 			uploadResults.Failed = append(uploadResults.Failed, uploadJSONFailure{Path: remotePath, Error: explainTransferError(cfg, err, true).Error()})
 		}
@@ -253,8 +255,9 @@ type uploadJSONFailure struct {
 
 // uploadResults collects what 'upload --json' reports.
 var uploadResults struct {
-	Uploaded []uploadJSONFile
-	Failed   []uploadJSONFailure
+	Uploaded      []uploadJSONFile
+	Failed        []uploadJSONFailure
+	ShardFailures []shardFailure
 }
 
 // emitUploadJSON prints the 'upload --json' document: every uploaded file,
@@ -272,13 +275,18 @@ func emitUploadJSON(err error) {
 	for _, f := range files {
 		bytes += f.Size
 	}
+	failures := uploadResults.ShardFailures
+	if failures == nil {
+		failures = []shardFailure{}
+	}
 	emitJSON(map[string]interface{}{
-		"ok":       err == nil,
-		"uploaded": len(files),
-		"failed":   len(failed),
-		"bytes":    bytes,
-		"files":    files,
-		"errors":   failed,
+		"ok":             err == nil,
+		"uploaded":       len(files),
+		"failed":         len(failed),
+		"bytes":          bytes,
+		"files":          files,
+		"errors":         failed,
+		"shard_failures": failures,
 	})
 }
 
