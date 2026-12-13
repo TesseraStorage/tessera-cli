@@ -78,9 +78,13 @@ replace go.sia.tech/siastorage => ../siastorage
 - `indexd` is pinned to a merged commit of the **private**
   `TesseraStorage/tessera-indexd` repository (the pseudo-version names it).
 - `siastorage` is a checkout of the **private** siastorage fork placed next to
-  this repository as `../siastorage`. The current `vendor/` was produced from
-  siastorage commit `93ded74c9c88a98ec25354bc0d2da7d32bee8800`; update this
-  line whenever `vendor/` is regenerated from a different commit.
+  this repository as `../siastorage`. The vendored tree started from
+  siastorage commit `93ded74c9c88a98ec25354bc0d2da7d32bee8800`. The upload host
+  pool (cooldown, refetch, and the pin retry) matches
+  `github.com/TesseraStorage/tessera-sdk-go` commit
+  `77de842eedae015b623c1cf33cfee105d406c919` (merged pull request 8). The CLI keeps building that
+  vendored tree because it links the private indexd fork's `appclient`
+  package. Update this note when that host-pool logic changes.
 
 Both are required together. A dependency's own `replace` directives are
 ignored, and the `siastorage` fork calls `appClient.ObjectHosts`, which exists

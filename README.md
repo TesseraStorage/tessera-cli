@@ -14,10 +14,10 @@ one static binary.
 ```bash
 curl -fsSL https://tessera.storage/install.sh | sh
 # same script, from the release: curl -fsSL https://github.com/TesseraStorage/tessera-cli/releases/latest/download/install.sh | sh
-# a specific version: ... | sh -s v1.21.1
+# a specific version: ... | sh -s v1.21.2
 ```
 
-Current release: **v1.21.1**. `tessera version` reports the git tag the release
+Current release: **v1.21.2**. `tessera version` reports the git tag the release
 workflow stamps into the binary. The same release also publishes `install.sh`
 and `install.ps1` (`https://github.com/TesseraStorage/tessera-cli/releases/latest/download/install.sh`),
 and lists both in its `SHA256SUMS`.
@@ -329,7 +329,16 @@ for one command. Nothing else changes: the same requests are sent either way.
 **Network hiccups and errors.** Read-only requests (GET/HEAD) retry up to 3
 times on a dropped connection (a bare `EOF`, a reset, a TLS handshake timeout)
 before failing, so a flaky sandbox link does not break `status`, `account` or
-`usage`. A connection failure suggests `tessera login` only when the server
+`usage`. Uploads keep the same host list size the indexer returns. A host that
+times out or errors is cooled and tried again after a backoff, and the client
+asks for a fresh host list when fewer than the slab's 30 shards plus a margin
+are still usable. A host that rejects the write because funds or the account
+balance are too low is not retried; that failure is reported as insufficient
+balance, not as "no more hosts available". Saving the object retries for about
+three minutes if the indexer restarts. `TESSERA_LOG_SHARD_FAILURES=1` prints
+each dropped host on stderr (`SHARDFAIL host=… slab=… kind=… reason=…`).
+`upload --json` and `sync --json` include those records as `shard_failures`.
+A connection failure suggests `tessera login` only when the server
 rejected the credentials; otherwise it says to check the network and retry.
 Error messages never print URL query strings (indexer URLs carry request
 signatures): they show `?<redacted>`. `tessera <command> --help` (upload,

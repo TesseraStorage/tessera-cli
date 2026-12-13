@@ -47,11 +47,22 @@ func (p PathInfo) sameContent(o PathInfo) bool {
 
 // Remote is the object-store side of a sync: an account's object events plus
 // path-aware upload/download helpers.
+// shardFailure is one host dropped from an upload, for --json output.
+type shardFailure struct {
+	Host   string `json:"host"`
+	Slab   int    `json:"slab"`
+	Kind   string `json:"kind"`
+	Reason string `json:"reason"`
+}
+
 type Remote struct {
 	sdk *siastorage.SDK
 	// inBatch suppresses the per-file progress bar while UploadBatch (which
 	// owns a batch-level bar) falls back to single-file uploads.
 	inBatch bool
+
+	dropMu   sync.Mutex
+	dropouts []shardFailure
 }
 
 // NewRemote wraps an SDK.
@@ -342,7 +353,10 @@ func (r *Remote) Upload(ctx context.Context, req uploadRequest, onProgress func(
 		fmt.Fprintln(os.Stderr, uploadWireNote(req.Size))
 	}
 	defer bar.Finish()
-	opts := []siastorage.UploadOption{siastorage.WithRedundancy(dataShards, parityShards)}
+	opts := []siastorage.UploadOption{
+		siastorage.WithRedundancy(dataShards, parityShards),
+		siastorage.WithUploadHostDropouts(r.noteHostDropout),
+	}
 	if bar != nil {
 		opts = append(opts, siastorage.WithUploadProgress(func(siastorage.ShardProgress) {
 			shardMu.Lock()
@@ -740,6 +754,36 @@ func (r *Remote) DeleteObject(ctx context.Context, objectID string) error {
 		return err
 	}
 	return nil
+}
+
+// noteHostDropout records a host removed from an upload. TESSERA_LOG_SHARD_FAILURES=1
+// also prints a stderr line in the same shape as a download shard failure,
+// plus the error text. --json includes the same records.
+func (r *Remote) noteHostDropout(d siastorage.HostDropout) {
+	rec := shardFailure{
+		Host:   d.HostKey.String(),
+		Slab:   d.SlabIndex,
+		Kind:   d.Kind.String(),
+		Reason: d.Reason,
+	}
+	if os.Getenv("TESSERA_LOG_SHARD_FAILURES") == "1" {
+		fmt.Fprintf(os.Stderr, "SHARDFAIL host=%s slab=%d kind=%s reason=%q\n", rec.Host, rec.Slab, rec.Kind, rec.Reason)
+	}
+	r.dropMu.Lock()
+	r.dropouts = append(r.dropouts, rec)
+	r.dropMu.Unlock()
+}
+
+// shardFailures returns the host dropouts recorded for this remote.
+func (r *Remote) shardFailures() []shardFailure {
+	r.dropMu.Lock()
+	defer r.dropMu.Unlock()
+	if len(r.dropouts) == 0 {
+		return []shardFailure{}
+	}
+	out := make([]shardFailure, len(r.dropouts))
+	copy(out, r.dropouts)
+	return out
 }
 
 // withDownloadShardFailures appends a WithDownloadShardFailures option when

@@ -13,15 +13,16 @@ func TestPinContextCapsLongUploadDeadline(t *testing.T) {
 	defer cancel()
 	pctx, pcancel, budget := pinContext(outer, 3)
 	defer pcancel()
-	if budget != pinTimeout || pinTimeout != 45*time.Second {
-		t.Fatalf("budget = %v, want 45s", budget)
+	want := pinTimeout + pinOutageBudget
+	if budget != want || pinTimeout != 45*time.Second || pinOutageBudget != 3*time.Minute {
+		t.Fatalf("budget = %v, want %v", budget, want)
 	}
 	dl, ok := pctx.Deadline()
 	if !ok {
 		t.Fatal("pin context has no deadline")
 	}
-	if left := time.Until(dl); left <= 0 || left > 45*time.Second {
-		t.Fatalf("pin deadline %v away, want (0, 45s]", left)
+	if left := time.Until(dl); left <= 0 || left > want {
+		t.Fatalf("pin deadline %v away, want (0, %v]", left, want)
 	}
 	// The overall upload deadline is untouched.
 	if odl, _ := outer.Deadline(); time.Until(odl) < 5*time.Hour {
@@ -44,13 +45,20 @@ func TestPinContextBackgroundIsBounded(t *testing.T) {
 	pctx, pcancel, _ := pinContext(context.Background(), 0)
 	defer pcancel()
 	dl, ok := pctx.Deadline()
-	if !ok || time.Until(dl) > 45*time.Second {
-		t.Fatalf("background pin context not bounded to 45s (ok=%v)", ok)
+	if !ok || time.Until(dl) > pinTimeout+pinOutageBudget {
+		t.Fatalf("background pin context not bounded (ok=%v)", ok)
 	}
 }
 
 func TestPinBudgetPerBatch(t *testing.T) {
-	cases := map[int]time.Duration{0: 45 * time.Second, 1: 45 * time.Second, 50: 45 * time.Second, 51: 90 * time.Second, 120: 135 * time.Second}
+	extra := pinOutageBudget
+	cases := map[int]time.Duration{
+		0:   45*time.Second + extra,
+		1:   45*time.Second + extra,
+		50:  45*time.Second + extra,
+		51:  90*time.Second + extra,
+		120: 135*time.Second + extra,
+	}
 	for n, want := range cases {
 		if got := pinBudget(n); got != want {
 			t.Errorf("pinBudget(%d) = %v, want %v", n, got, want)
