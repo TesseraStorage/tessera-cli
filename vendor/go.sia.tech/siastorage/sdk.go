@@ -25,7 +25,12 @@ import (
 	"golang.org/x/crypto/chacha20"
 )
 
-const pinBatchSize = 50
+// pinBatchSize is the maximum number of slabs sent to the indexer in a
+// single PinSlabs request. Lowered from 50 to 10: the indexer's app API has a
+// 30s write timeout and a 50-slab batch measured 42-66s on a 640-slab object,
+// so large uploads died with HTTP 502 mid-response. ~1.3s/slab keeps each batch
+// inside the deadline; total pin time is unchanged.
+const pinBatchSize = 10
 
 type (
 	HostClient interface {
@@ -109,6 +114,10 @@ type (
 
 		wrapHosts  func(HostClient) HostClient
 		hostsCache *hostCache
+
+		// rankHosts enables client/v2's rank ordering (Q1 egress for reads,
+		// Q2 ingress for writes). Off by default; see WithHostRanking.
+		rankHosts bool
 
 		newHosts func(*hostCache) hostClient
 
@@ -1158,6 +1167,16 @@ func WithLogger(log *zap.Logger) Option {
 	}
 }
 
+// WithHostRanking enables ordering hosts by the ranks indexd publishes: R1
+// (egress) for downloads, R2 (ingress) for uploads. Failure rate still sorts
+// first; ranks break ties and hosts without a rank fall through to throughput
+// ordering. Default is off.
+func WithHostRanking() Option {
+	return func(s *SDK) {
+		s.rankHosts = true
+	}
+}
+
 func initSDK(appKey types.PrivateKey, app appClient, opts ...Option) (*SDK, error) {
 	sdk := &SDK{
 		appKey:     appKey,
@@ -1171,7 +1190,11 @@ func initSDK(appKey types.PrivateKey, app appClient, opts ...Option) (*SDK, erro
 		opt(sdk)
 	}
 
-	sdk.hosts = client.New(client.NewProvider(sdk.hostsCache), sdk.log.Named("client"))
+	prov := client.NewProvider(sdk.hostsCache)
+	if sdk.rankHosts {
+		prov.Q1, prov.Q2 = true, true
+	}
+	sdk.hosts = client.New(prov, sdk.log.Named("client"))
 
 	if sdk.wrapHosts != nil {
 		if wrapped := sdk.wrapHosts(sdk.hosts); wrapped != nil {
@@ -1181,7 +1204,11 @@ func initSDK(appKey types.PrivateKey, app appClient, opts ...Option) (*SDK, erro
 
 	if sdk.newHosts == nil {
 		sdk.newHosts = func(store *hostCache) hostClient {
-			hc := hostClient(client.New(client.NewProvider(store), sdk.log.Named("client")))
+			prov := client.NewProvider(store)
+			if sdk.rankHosts {
+				prov.Q1, prov.Q2 = true, true
+			}
+			hc := hostClient(client.New(prov, sdk.log.Named("client")))
 			if sdk.wrapHosts != nil {
 				if wrapped := sdk.wrapHosts(hc); wrapped != nil {
 					hc = wrapped
