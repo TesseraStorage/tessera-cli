@@ -7,3 +7,8 @@ tessera_build
 
 # internal agent notes -- never published
 AGENTS.md
+
+# internal notes/reports -- not product docs
+STASHED.md
+REPORT-*.md
+artifacts/REPORT-*.md
