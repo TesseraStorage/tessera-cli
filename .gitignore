@@ -4,3 +4,6 @@
 *.exe
 dist/
 tessera_build
+
+# internal agent notes -- never published
+AGENTS.md
