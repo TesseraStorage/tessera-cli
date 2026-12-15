@@ -5,7 +5,7 @@
 //	tessera login       Connect this machine to Tessera
 //	tessera signup      Create an agent account (API key shown once)
 //	tessera account     Show billing account, balance, and usage
-//	tessera topup       Add funds (NOWPayments deposit address or invoice)
+//	tessera topup       Add funds (crypto address, invoice, or card)
 //	tessera logout      Remove local credentials
 //	tessera whoami      Show current account identity
 //	tessera status      Account info + total storage used
@@ -106,7 +106,7 @@ func main() {
 		cmdSecrets(args)
 	case "topup":
 		if !hasFlag(args, "--coins") && !hasFlag(args, "--minimums") && !hasFlag(args, "--help") && !hasFlag(args, "-h") && len(positional(args)) < 1 {
-			usageError("topup <amount> [--asset <code>] [--invoice] [--json] [--wait|--no-wait]  (tessera topup --help)")
+			usageError("topup <amount> [--asset <code>] [--invoice | --card] [--json] [--wait|--no-wait]  (tessera topup --help)")
 		}
 		cmdTopup(args)
 	case "wallet":
@@ -477,11 +477,13 @@ Billing & account:
   {exe} account purge-data [--yes]  Permanently delete all files, keep the account
   {exe} dashboard               Print a one-time browser login link (10 minutes)
   {exe} dashboard --logout-all  Sign out every browser session for this account
-  {exe} topup <amount> [--asset <code>] [--invoice]
+  {exe} topup <amount> [--asset <code>] [--invoice | --card]
                              Add funds (see 'tessera topup --minimums' for the
                              current range): a NOWPayments deposit address in
                              a chosen coin (USDC on Base by default; XMR, BTC,
-                             ETH, USDT...), or a browser invoice (--invoice).
+                             ETH, USDT...), a browser invoice (--invoice), or
+                             a card payment on a hosted Airwallex page (--card,
+                             USD, $5 minimum).
                              A terminal also shows a deposit-address QR
                              (--no-qr to hide; --qr=address for the address
                              only). See 'tessera topup --help'.
