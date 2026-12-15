@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,13 +22,22 @@ import (
 	"go.sia.tech/indexd/client/v2"
 	"go.sia.tech/indexd/hosts"
 	"go.sia.tech/indexd/slabs"
+	"go.sia.tech/mux/v3"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/chacha20"
 )
 
 // pinBatchSize is the maximum number of slabs sent to the indexer in a
 // single PinSlabs request.
-const pinBatchSize = 50
+//
+// TESSERA FORK: lowered from 50 to 10 on 2026-12-13. The live indexer's
+// application API runs an http.Server with WriteTimeout=30s
+// (cmd/indexd/run.go, appAPI), and a 50-slab PinSlabs batch measured
+// 42-66s against the live fleet for a 640-slab object, so every large
+// upload died with "failed to pin slabs: HTTP 502" after the connection
+// was cut mid-response. At the observed ~1.3s/slab this keeps each batch
+// well under the server's write deadline; total pin time is unchanged.
+const pinBatchSize = 10
 
 type (
 	// A HostClient is an interface for interacting with hosts.
@@ -155,6 +165,12 @@ type (
 		wrapHosts  func(HostClient) HostClient
 		hostsCache *hostCache
 
+		// rankHosts turns on the client's use of indexd's published host ranks
+		// (R1 egress for reads, R2 ingress for writes) when ordering hosts.
+		// Off by default: it changes host ordering for every existing user of
+		// the library. See WithHostRanking.
+		rankHosts bool
+
 		// newHosts builds a hostClient over a given host store. Production
 		// code always builds a real client.New(client.NewProvider(store), ...);
 		// mocked SDKs override this to hand back the same mock client
@@ -231,6 +247,41 @@ func classifyReadErr(err error) ShardFailureKind {
 	// etc) is a transport-layer failure, same as the Rust classifier's
 	// RPCError::UnknownHost/RPCError::Elapsed arms.
 	return ShardFailureTransport
+}
+
+// describeReadErr rewrites the error an aborted sector read returns so that a
+// report or log says what actually happened rather than what the transport
+// library happened to print.
+//
+// Two cases are rewritten:
+//
+//   - our own read deadline fired (readDeadlineErr != nil while the parent
+//     download context is still live). coreutils' openStream goroutine closes
+//     the stream when its context is done, so the pending read returns
+//     mux.ErrClosedStream -- "stream was gracefully closed", which reads as if
+//     the host hung up. It did not: the host simply sent nothing before our
+//     deadline.
+//   - mux.ErrUnknownStream, which is fatal to the whole connection: the host
+//     sent a frame for a stream this client had already closed, after the
+//     mux's closed-stream bookkeeping window expired.
+//
+// Both keep the original error wrapped, so errors.Is/As callers still see it.
+func describeReadErr(err error, readDeadlineErr, downloadErr error, timeout time.Duration) error {
+	if err == nil {
+		return nil
+	}
+	if readDeadlineErr != nil && downloadErr == nil {
+		return fmt.Errorf("host read timed out after %s: the host sent no data before this client's read deadline closed the stream (underlying: %w)", timeout, err)
+	}
+	if errors.Is(err, mux.ErrUnknownStream) || strings.Contains(err.Error(), mux.ErrUnknownStream.Error()) {
+		// The string fallback is deliberate: the mux sets this as its own
+		// connection-level error, and intermediate layers (rhp4's response
+		// reader) can surface it as text rather than as a wrapped value, so
+		// errors.Is alone misses it in practice. The text is unique to this
+		// sentinel.
+		return fmt.Errorf("connection killed by a late frame for a stream this client had already closed (mux ErrUnknownStream): %w", err)
+	}
+	return err
 }
 
 var (
@@ -314,6 +365,17 @@ func (s *SDK) downloadSlab(ctx context.Context, hc hostClient, slab slabs.SlabSl
 			start := time.Now()
 			_, err := hc.ReadSector(timeoutCtx, s.appKey, d.sector.HostKey, d.sector.Root, buf, offset, length)
 			elapsed := time.Since(start)
+			// TESSERA FORK: the raw error text from an aborted read is
+			// misleading. When our own read deadline fires, coreutils'
+			// openStream goroutine closes the stream and the pending read
+			// returns mux.ErrClosedStream ("stream was gracefully closed"),
+			// which reads like the host hung up when in fact the host sent
+			// nothing at all. Likewise a mux connection killed by a late
+			// frame for a stream we had already abandoned surfaces as
+			// "frame received for unknown stream" with no hint of the cause.
+			// Rewrite both so a report says what happened. The underlying
+			// error stays wrapped for errors.Is/As callers.
+			err = describeReadErr(err, timeoutCtx.Err(), ctx.Err(), timeout)
 			// a read aborted because the chunk already had enough shards
 			// measured the cancellation, not the network, so it is not a
 			// congestion signal
@@ -1410,6 +1472,22 @@ func WithLogger(log *zap.Logger) Option {
 	}
 }
 
+// WithHostRanking enables ordering hosts by the ranks indexd publishes for them:
+// R1 (egress: cheapest + fastest) for downloads, R2 (ingress: fastest to write)
+// for uploads. Failure rate still sorts first; ranks only break ties among hosts
+// with the same failure history, and hosts with no published rank fall through to
+// the throughput ordering.
+//
+// TESSERA FORK ADDITION. The rank ordering exists in client/v2 behind the
+// Provider.Q1/Q2 switches, which default off. Nothing in this SDK ever set them,
+// so the ranks the server publishes were fetched and ignored. This option is how
+// a caller opts in.
+func WithHostRanking() Option {
+	return func(s *SDK) {
+		s.rankHosts = true
+	}
+}
+
 func initSDK(appKey types.PrivateKey, app appClient, opts ...Option) (*SDK, error) {
 	sdk := &SDK{
 		appKey:     appKey,
@@ -1424,7 +1502,11 @@ func initSDK(appKey types.PrivateKey, app appClient, opts ...Option) (*SDK, erro
 	}
 
 	// create the host client
-	sdk.hosts = client.New(client.NewProvider(sdk.hostsCache), sdk.log.Named("client"))
+	prov := client.NewProvider(sdk.hostsCache)
+	if sdk.rankHosts {
+		prov.Q1, prov.Q2 = true, true
+	}
+	sdk.hosts = client.New(prov, sdk.log.Named("client"))
 	// Apply the WithHostClient decorator AFTER the real transport exists, so a wrapper always
 	// receives a fully-configured client and can only observe -- never replace -- how hosts are
 	// reached. (Tessera fork addition.)
@@ -1440,7 +1522,11 @@ func initSDK(appKey types.PrivateKey, app appClient, opts ...Option) (*SDK, erro
 	// sonnet-packet-t-sdk-go-2026-09-27.)
 	if sdk.newHosts == nil {
 		sdk.newHosts = func(store *hostCache) hostClient {
-			hc := hostClient(client.New(client.NewProvider(store), sdk.log.Named("client")))
+			prov := client.NewProvider(store)
+			if sdk.rankHosts {
+				prov.Q1, prov.Q2 = true, true
+			}
+			hc := hostClient(client.New(prov, sdk.log.Named("client")))
 			if sdk.wrapHosts != nil {
 				if wrapped := sdk.wrapHosts(hc); wrapped != nil {
 					hc = wrapped
