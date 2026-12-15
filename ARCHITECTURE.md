@@ -228,13 +228,18 @@ is the single, documented exception that prints the one-time key.
   output.
 - **Hosted invoice (`--invoice`).** Requests the invoice link explicitly; this
   preserves the older invoice-only flow.
+- **Card (`--card`).** Posts rail `airwallex` and prints the hosted Airwallex
+  card page from the returned `invoice_url`; `client_secret` stays in `--json`
+  output. The amount is USD only and the CLI refuses `--asset`/`--coin` with
+  it. `--wait` follows the intent until it is completed, failed or expired.
 
 `--coin <code>` selects the asset on the default direct-address path;
 `topup --coins` lists accepted coins without needing an amount. `--json` emits
-one document on the default, invoice, coin-list and minimums paths. Before a NOWPayments deposit address is
+one document on the default, invoice, card, coin-list and minimums paths. Before a NOWPayments deposit address is
 created, the CLI reads `GET /billing/topup/minimums` (public, cached 10 min
 server-side) and refuses an amount below that coin's processor minimum
-with the real number; a browser invoice is not pre-checked. The server
+with the real number; a browser invoice is not pre-checked. `--card` is
+pre-checked against the card rail's `minimum_usd`. The server
 enforces the same rule as `409 below_asset_minimum` with
 `minimum_usd`. Every method starts at $5 (and stops at $10,000).
 `topup --minimums` prints the range and any higher per-coin minimum. A failure to read the

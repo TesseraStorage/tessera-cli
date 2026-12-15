@@ -24,13 +24,15 @@ var (
 //	tessera topup <amount>                  # default: NOWPayments deposit address
 //	tessera topup <amount> --coin <code>    # another coin
 //	tessera topup <amount> --invoice        # hosted invoice link only
+//	tessera topup <amount> --card           # Airwallex hosted card page (USD)
 //	tessera topup <amount> --json           # machine-readable
 //	tessera topup <amount> --wait|--no-wait # control polling
 //	tessera topup --coins                   # list accepted coins
 //
 // The default path asks for a NOWPayments deposit address (USDC on Base) and,
 // on an interactive terminal, polls until the intent reaches a terminal state.
-// --invoice asks for a hosted invoice page instead.
+// --invoice asks for a hosted invoice page instead. --card creates an
+// Airwallex card intent and prints its hosted payment page.
 func cmdTopup(args []string) {
 	if hasFlag(args, "--help") || hasFlag(args, "-h") {
 		fmt.Print(topupHelp)
@@ -98,6 +100,7 @@ type topupRequest struct {
 	amount      string
 	payCurrency string
 	invoice     bool
+	card        bool
 	json        bool
 	wait        bool
 	noWait      bool
@@ -131,7 +134,7 @@ func parseTopupArgs(args []string) (topupRequest, error) {
 		return topupRequest{}, errors.New("--x402 and --payment are not tessera topup flags; create a deposit address with: tessera topup <amount>")
 	}
 	if len(pos) != 1 {
-		return topupRequest{}, errors.New("usage: tessera topup <amount> [--asset <code>] [--invoice] [--json] [--wait|--no-wait]")
+		return topupRequest{}, errors.New("usage: tessera topup <amount> [--asset <code>] [--invoice | --card] [--json] [--wait|--no-wait]")
 	}
 	req := topupRequest{amount: pos[0]}
 	if err := validateTopupAmount(req.amount); err != nil {
@@ -164,6 +167,13 @@ func parseTopupArgs(args []string) (topupRequest, error) {
 	}
 	req.payCurrency = payCurrency
 	req.invoice = hasFlag(args, "--invoice")
+	req.card = hasFlag(args, "--card")
+	if req.card && req.invoice {
+		return topupRequest{}, errors.New("--card and --invoice conflict: the card method is always a hosted page; use one")
+	}
+	if req.card && req.payCurrency != "" {
+		return topupRequest{}, errors.New("--card pays in USD by card; drop --asset/--coin/--pay-currency")
+	}
 	req.json = hasFlag(args, "--json")
 	req.wait = hasFlag(args, "--wait")
 	req.noWait = hasFlag(args, "--no-wait")
@@ -187,7 +197,7 @@ func topupValueFlag(args []string, name string) (string, error) {
 	}
 	v, ok := flagValue(args, name)
 	if !ok || v == "" {
-		return "", fmt.Errorf("%s requires a value — usage: tessera topup <amount> [--asset <code>] [--invoice] [--json] [--wait|--no-wait]", name)
+		return "", fmt.Errorf("%s requires a value — usage: tessera topup <amount> [--asset <code>] [--invoice | --card] [--json] [--wait|--no-wait]", name)
 	}
 	return v, nil
 }
@@ -243,6 +253,9 @@ func topupClient() (billingAPI, error) {
 // error otherwise; describeTopupError turns that error into the printed
 // guidance.
 func runTopup(api billingAPI, req topupRequest) error {
+	if req.card {
+		return runTopupCard(api, req)
+	}
 	return runTopupAddress(api, req)
 }
 
@@ -298,6 +311,97 @@ func runTopupAddress(api billingAPI, req topupRequest) error {
 	}
 	printTopupInvoice(resp)
 	return nil
+}
+
+// runTopupCard creates an Airwallex card intent and prints the hosted card
+// page. The amount is fixed in USD and the payer enters card details on
+// Airwallex's page; --wait follows the intent until the processor confirms it
+// and the balance is credited.
+func runTopupCard(api billingAPI, req topupRequest) error {
+	if err := checkCardMinimum(api, req); err != nil {
+		return err
+	}
+	var resp map[string]any
+	var err error
+	if m, ok := api.(topupModeAPI); ok {
+		resp, err = m.TopupWithMode(req.amount, "airwallex", "", "", "")
+	} else {
+		resp, err = api.Topup(req.amount, "airwallex", "", "")
+	}
+	if err != nil {
+		return err
+	}
+	if topupField(resp, "invoice_url") == "—" {
+		return errors.New("the server created the card intent but returned no card page URL")
+	}
+	out := withAmount(resp, req.amount)
+	wait := shouldWait(req)
+	if req.json {
+		if !wait {
+			emitJSON(out)
+		}
+	} else {
+		printTopupCard(out)
+	}
+	if wait {
+		return pollTopup(api, out, req)
+	}
+	return nil
+}
+
+// checkCardMinimum refuses before an intent is created when the amount is
+// below the card rail's live minimum. The CLI already enforces $5 locally;
+// this catches a server that has raised the floor. Any failure to read the
+// minimum is ignored: the server enforces the same rule.
+func checkCardMinimum(api billingAPI, req topupRequest) error {
+	m, ok := api.(topupMinimumsAPI)
+	if !ok {
+		return nil
+	}
+	doc, err := m.TopupMinimums("")
+	if err != nil {
+		return nil
+	}
+	rails, _ := doc["rails"].(map[string]any)
+	card, _ := rails["airwallex"].(map[string]any)
+	minStr, _ := card["minimum_usd"].(string)
+	if minStr == "" {
+		return nil
+	}
+	minimum, err1 := strconv.ParseFloat(minStr, 64)
+	amount, err2 := strconv.ParseFloat(req.amount, 64)
+	if err1 != nil || err2 != nil || amount >= minimum-1e-9 {
+		return nil
+	}
+	extra := map[string]any{"error": "below_asset_minimum", "minimum_usd": minStr, "mode": "card"}
+	return &billingError{Status: http.StatusConflict, Code: "below_asset_minimum", Extra: extra}
+}
+
+// moneyLabel renders a USD field with two decimals when it is numeric, so a
+// server that returns 5 (a JSON number) still prints $5.00.
+func moneyLabel(raw string) string {
+	if raw == "—" {
+		return raw
+	}
+	if v, err := strconv.ParseFloat(raw, 64); err == nil {
+		return strconv.FormatFloat(v, 'f', 2, 64)
+	}
+	return raw
+}
+
+// printTopupCard renders the card intent: the hosted page URL is the one
+// thing the payer needs; the client_secret stays in JSON output.
+func printTopupCard(resp map[string]any) {
+	fmt.Println("Top-up card page created (Airwallex).")
+	fmt.Println()
+	fmt.Printf("  Payment intent: %s\n", topupField(resp, "payment_intent_id"))
+	fmt.Printf("  Amount:         $%s\n", moneyLabel(topupField(resp, "amount_usd")))
+	fmt.Printf("  Card page:      %s\n", topupField(resp, "invoice_url"))
+	fmt.Printf("  Open until:     %s\n", localTimeLabel(topupField(resp, "expires_at"), time.Now()))
+	fmt.Println()
+	fmt.Println("Open the card page in a browser and enter your card details. Apple Pay or")
+	fmt.Println("Google Pay may also be offered, depending on the browser and country.")
+	fmt.Println("The balance is credited after the card payment is confirmed.")
 }
 
 // runTopupCoins lists the coins the server accepts. It needs no credential:
@@ -392,8 +496,12 @@ func topupRailsOpen(acct map[string]any, rail string) bool {
 // not spin forever.
 func pollTopup(api billingAPI, initial map[string]any, req topupRequest) error {
 	statusAPI, ok := api.(topupStatusAPI)
+	page := "invoice URL"
+	if req.card {
+		page = "card page"
+	}
 	if !ok {
-		fmt.Fprintln(os.Stderr, "This server does not support top-up status polling; open the invoice URL or run 'tessera account' later.")
+		fmt.Fprintf(os.Stderr, "This server does not support top-up status polling; open the %s or run 'tessera account' later.\n", page)
 		return nil
 	}
 	id := topupField(initial, "payment_intent_id")
@@ -428,7 +536,7 @@ func pollTopup(api billingAPI, initial map[string]any, req topupRequest) error {
 				emitJSON(mergeTopup(initial, status))
 			} else {
 				fmt.Println("Still pending; the payment has not confirmed yet.")
-				fmt.Printf("Check later with 'tessera account' or open the invoice URL.\n")
+				fmt.Printf("Check later with 'tessera account' or open the %s.\n", page)
 			}
 			return nil
 		}
@@ -579,6 +687,13 @@ func describeTopupError(err error) string {
 	}
 	switch {
 	case be.Status == http.StatusConflict && be.Code == "below_asset_minimum":
+		if topupField(be.Extra, "mode") == "card" {
+			head := "below_asset_minimum — this amount is below the card minimum, so nothing was created."
+			if minimum := topupField(be.Extra, "minimum_usd"); minimum != "—" {
+				head = fmt.Sprintf("below_asset_minimum — the card minimum is $%s, so nothing was created.", minimum)
+			}
+			return head + "\n" + smallTopupGuidance
+		}
 		asset := "this coin"
 		if coin := topupField(be.Extra, "pay_currency"); coin != "—" {
 			asset = assetLabel(coin, "")
@@ -705,6 +820,15 @@ func runTopupMinimums(req topupRequest) error {
 	}
 	fmt.Printf("  1. Deposit address in %s %s: %s\n", assetLabel(fmt.Sprint(np["pay_currency"]), ""), hint, deposit)
 	fmt.Printf("  2. Browser invoice (--invoice, pay in any accepted coin): $%.2f\n", float64(topupMinUSD))
+	awx, _ := rails["airwallex"].(map[string]any)
+	cardMin := fmt.Sprintf("$%.2f", float64(topupMinUSD))
+	if parsed, err := strconv.ParseFloat(fmt.Sprint(awx["minimum_usd"]), 64); err == nil && parsed > 0 {
+		cardMin = fmt.Sprintf("$%.2f", parsed)
+	}
+	if enabled, ok := awx["enabled"].(bool); ok && !enabled {
+		cardMin = "unavailable right now"
+	}
+	fmt.Printf("  3. Card payment (--card, hosted Airwallex page): %s\n", cardMin)
 	fmt.Printf("A few coins have a higher processor minimum for a deposit address: tessera topup --minimums --asset <code>\n")
 	return nil
 }
@@ -835,7 +959,8 @@ func resolveAssetCode(api billingAPI, code string) (string, error) {
 
 const topupHelp = `Usage: tessera topup <usd> [options]
 
-Add funds through NOWPayments. Top-ups are between $5 and $10,000.
+Add funds with a crypto deposit, a browser invoice, or a card payment.
+Top-ups are between $5 and $10,000.
 
   1. Deposit address in a coin you choose (default: USDC on Base).
        tessera topup 5                     # USDC on Base
@@ -850,10 +975,16 @@ Add funds through NOWPayments. Top-ups are between $5 and $10,000.
      (USDC, USDT, BTC, ETH, XMR, SOL, LTC and hundreds more).
        tessera topup 5 --invoice
 
+  3. Card payment on a hosted Airwallex page (USD only, $5 minimum):
+       tessera topup 5 --card
+     Open the printed card page and enter your card details. Apple Pay or
+     Google Pay may also be offered, depending on the browser and country.
+
 Options:
   --asset <code>   coin for a deposit address (alias: --coin, --pay-currency);
                    a bare ticker like 'usdt' lists its networks
   --invoice        hosted browser invoice instead of an address
+  --card           pay by card on the Airwallex hosted page (USD, $5 minimum)
   --json           one machine-readable JSON document
   --wait|--no-wait poll until paid (default on an interactive terminal)
   --no-qr          do not print a QR code
@@ -868,7 +999,7 @@ QR code. The caption says whether the QR fills in the amount or only the
 address (enter the amount shown above). If the processor returns a memo or
 destination tag, it is printed with the address and again next to the QR —
 the QR does not include it. The tag must be included with the payment or
-the funds cannot be credited. The QR is omitted for --invoice, --json,
+the funds cannot be credited. The QR is omitted for --invoice, --card, --json,
 --quiet, and when output is not a terminal.
 
 Discover:

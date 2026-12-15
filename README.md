@@ -116,7 +116,7 @@ build/
 | `account [--json]` | Billing account dashboard (status, balance, usage, active credential). When packing would free stored blocks, a hint points at `tessera optimize` |
 | `dashboard` | Print a one-time browser login link (10 minutes) |
 | `dashboard --logout-all` | Sign out every browser session for this account |
-| `topup <amount> [--asset <code>] [--invoice] [--json] [--wait\|--no-wait]` | Add funds through NOWPayments, $5 to $10,000: a deposit address in a chosen coin (USDC on Base by default; `--asset xmr`, `btc`, `eth`, `usdttrc20`…), or a browser invoice in any accepted coin (`--invoice`). `tessera topup --help` explains both |
+| `topup <amount> [--asset <code>] [--invoice \| --card] [--json] [--wait\|--no-wait]` | Add funds, $5 to $10,000: a deposit address in a chosen coin (USDC on Base by default; `--asset xmr`, `btc`, `eth`, `usdttrc20`…), a browser invoice in any accepted coin (`--invoice`), or a card payment on a hosted Airwallex page (`--card`, USD, $5 minimum). `tessera topup --help` explains all three |
 | `topup --minimums [--asset <code>] [--json]` | Show the $5 to $10,000 range and a coin's processor minimum for a deposit address |
 | `topup --coins [--json]` | List the coins accepted for top-ups |
 | `status` | Account funded (yes/no, or unknown when the balance cannot be read, e.g. no billing key on this machine) + file count + total storage. JSON key `ready` is unchanged. Transfers still run their own host-funding check |
@@ -142,7 +142,7 @@ releases; empty lists are `[]`, not `null`. Errors are not always JSON: a
 usage error or bad input found before the command runs, and a balance block
 before an upload, print plain text to stderr and exit non-zero, so check the
 exit status before parsing stdout. `topup --json` works on the
-default address, invoice, `--coins`, and `--minimums` paths. `signup --json` prints the account id and its one-time API
+default address, invoice, `--card`, `--coins`, and `--minimums` paths. `signup --json` prints the account id and its one-time API
 key and recovery phrase (or, with `--secrets-file <path>`, only the file path).
 
 ## Billing and agent accounts
@@ -178,7 +178,7 @@ tessera topup --coins               # list accepted coins
 tessera usage --cost                # billing section + netted egress estimate
 ```
 
-**Two ways to pay, both through NOWPayments.**
+**Three ways to pay: two through NOWPayments, one by card.**
 
 1. **Deposit address in a coin you choose** — `tessera topup <usd>` (USDC on
    Base) or `--asset <code>` (`xmr`, `btc`, `eth`, `sol`, `ltc`, `usdttrc20`,
@@ -189,6 +189,9 @@ tessera usage --cost                # billing section + netted egress estimate
 2. **Browser invoice** — `tessera topup <usd> --invoice` opens a NOWPayments
    page where you pick any accepted coin (USDC, USDT, BTC, ETH, XMR, SOL, LTC
    and hundreds more).
+3. **Card payment** — `tessera topup <usd> --card` creates an Airwallex card
+   intent and prints a hosted card page. Card top-ups are USD only, from $5.
+   The balance is credited after Airwallex confirms the payment.
 
 Assets are shown in plain words ("USDC on Base", "Monero (XMR)"), and every
 time is printed in your local time zone with the offset named, e.g.
@@ -219,7 +222,7 @@ explicitly. Before creating a deposit address the CLI reads that coin's processo
 amount is below it, refuses with the real number and creates nothing.
 
 **Top-up range.** Top-ups are between $5 and $10,000 on every method (deposit
-address or browser invoice). A few coins have a higher processor
+address, browser invoice or card). A few coins have a higher processor
 minimum for a deposit address; the CLI and server refuse those amounts before
 creating anything (`409 below_asset_minimum` with `minimum_usd`).
 `tessera topup --minimums [--asset <code>]` prints the range and that coin's
