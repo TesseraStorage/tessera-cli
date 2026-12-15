@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"go.sia.tech/core/types"
@@ -328,10 +329,18 @@ func main() {
 		failedSeen    = make(map[int]struct{})
 		distinctHosts = make(map[string]struct{})
 		shardsOK      int
+		// The SDK fires these callbacks from every chunk's goroutines at
+		// once, so every shared map/slice below is guarded. Without this a
+		// run with many simultaneous failures dies with
+		// "fatal error: concurrent map writes" (seen on 2026-12-15 with a
+		// 3s host timeout, 166 events in flight).
+		mu sync.Mutex
 	)
 
 	opts := []siastorage.DownloadOption{
 		siastorage.WithDownloadShardFailures(func(f siastorage.ShardFailure) {
+			mu.Lock()
+			defer mu.Unlock()
 			since := time.Since(started)
 			hk := f.HostKey.String()
 			kind := f.Kind.String()
@@ -371,7 +380,11 @@ func main() {
 			}
 			perHost[hk].add(f.Kind)
 		}),
-		siastorage.WithDownloadProgress(func(p siastorage.ShardProgress) { shardsOK++ }),
+		siastorage.WithDownloadProgress(func(p siastorage.ShardProgress) {
+			mu.Lock()
+			shardsOK++
+			mu.Unlock()
+		}),
 	}
 	if *maxBufferedChunks > 0 {
 		opts = append(opts, siastorage.WithDownloadMaxBufferedChunks(*maxBufferedChunks))
