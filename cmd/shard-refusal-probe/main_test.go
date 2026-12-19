@@ -53,9 +53,35 @@ func TestCollectorConcurrent(t *testing.T) {
 	}
 }
 
+func TestBuildFundRefusals(t *testing.T) {
+	perSlab := map[int]map[string]struct{}{
+		2: {"ed25519:bbb": {}, "ed25519:aaa": {}},
+		0: {"ed25519:bbb": {}},
+	}
+	refusals, perHost := buildFundRefusals(perSlab)
+	if len(refusals) != 3 || refusals[0].SlabIndex != 0 || refusals[0].HostKey != "ed25519:bbb" ||
+		refusals[1].SlabIndex != 2 || refusals[1].HostKey != "ed25519:aaa" ||
+		refusals[2].SlabIndex != 2 || refusals[2].HostKey != "ed25519:bbb" {
+		t.Fatalf("refusals = %+v", refusals)
+	}
+	if len(perHost) != 2 || perHost[0].HostKey != "ed25519:aaa" || perHost[0].RefusalCount != 1 ||
+		perHost[0].SlabIndexes[0] != 2 || perHost[1].HostKey != "ed25519:bbb" || perHost[1].RefusalCount != 2 ||
+		perHost[1].SlabIndexes[0] != 0 || perHost[1].SlabIndexes[1] != 2 {
+		t.Fatalf("perHost = %+v", perHost)
+	}
+	empty, emptyHosts := buildFundRefusals(map[int]map[string]struct{}{})
+	if empty == nil || emptyHosts == nil || len(empty) != 0 || len(emptyHosts) != 0 {
+		t.Fatalf("empty = %+v, emptyHosts = %+v", empty, emptyHosts)
+	}
+}
+
 func TestEmptyListsAreArrays(t *testing.T) {
 	c := newCollector(time.Now())
-	b, err := json.Marshal(shardFailuresReport{Events: c.events, FailedSlabs: c.failedSlabs, InvalidReasons: []string{}, CycleBuckets: []cycleBucket{}, PerHost: []hostFailureCounts{}})
+	refusals, fundPerHost := buildFundRefusals(c.perSlabFunds)
+	b, err := json.Marshal(shardFailuresReport{
+		Events: c.events, FailedSlabs: c.failedSlabs, InvalidReasons: []string{}, CycleBuckets: []cycleBucket{},
+		PerHost: []hostFailureCounts{}, OutOfFundsRefusals: refusals, OutOfFundsPerHost: fundPerHost,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +89,7 @@ func TestEmptyListsAreArrays(t *testing.T) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"events", "failed_slabs", "invalid_reasons", "cycle_buckets", "per_host"} {
+	for _, k := range []string{"events", "failed_slabs", "invalid_reasons", "cycle_buckets", "per_host", "out_of_funds_refusals", "out_of_funds_per_host"} {
 		if _, ok := m[k].([]any); !ok {
 			t.Errorf("%s = %v, want []", k, m[k])
 		}

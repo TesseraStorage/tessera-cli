@@ -1,9 +1,12 @@
 // Command shard-refusal-probe downloads one object with the Tessera Go SDK
-// (the same SDK and settings the CLI ships) and writes a schema-2
+// (the same SDK and settings the CLI ships) and writes a schema-3
 // shard-failure report.
 //
-// The report's peak_fund_refusals_per_slab is the number the indexer's
-// funding tooling reads, and only when valid is true. Because the probe uses
+// Schema 3 lists every distinct out-of-funds refusal as a (slab, host) pair
+// and groups them per host. The denominator is the full-shard read count:
+// total_slabs * min_shards_per_slab. pass is true only when the report is
+// valid and there were zero out-of-funds refusals. The legacy schema-2 peak
+// fields remain for fundingcontrol compatibility. Because the probe uses
 // the CLI's own SDK, including the CLI's host-hints setting (see
 // internal/hosthints), the host choice and transfer behaviour it measures are
 // the client's, not a second implementation's.
@@ -48,7 +51,7 @@ const appKeyEnv = "SHARD_PROBE_APP_KEY"
 
 const (
 	fundingCycle               = 120 * time.Second
-	schemaVersion              = 2
+	schemaVersion              = 3
 	minShardsPerSlab           = 10
 	maxTransportFailurePercent = 5
 )
@@ -187,6 +190,17 @@ type hostFailureCounts struct {
 	failureCounts
 }
 
+type outOfFundsRefusal struct {
+	SlabIndex int    `json:"slab_index"`
+	HostKey   string `json:"host_key"`
+}
+
+type hostFundRefusals struct {
+	HostKey      string `json:"host_key"`
+	RefusalCount int    `json:"refusal_count"`
+	SlabIndexes  []int  `json:"slab_indexes"`
+}
+
 type validityLimits struct {
 	MinShardsAttempted         int `json:"min_shards_attempted"`
 	MinShardsPerSlab           int `json:"min_shards_per_slab"`
@@ -221,6 +235,12 @@ type shardFailuresReport struct {
 	PeakFundSlabIndex       *int                `json:"peak_fund_slab_index"`
 	PerHost                 []hostFailureCounts `json:"per_host"`
 	Limits                  validityLimits      `json:"limits"`
+	FullShardReads          int                 `json:"full_shard_reads"`
+	OutOfFundsRefusals      []outOfFundsRefusal `json:"out_of_funds_refusals"`
+	OutOfFundsDistinctHosts int                 `json:"out_of_funds_distinct_hosts"`
+	OutOfFundsPerHost       []hostFundRefusals  `json:"out_of_funds_per_host"`
+	OutOfFundsPerFullShard  float64             `json:"out_of_funds_per_full_shard_read"`
+	Pass                    bool                `json:"pass"`
 }
 
 // collector accumulates the SDK's download callbacks. The SDK may call them
@@ -309,6 +329,44 @@ func (c *collector) slabFailure(idx int, _ error) {
 		c.failedSeen[idx] = struct{}{}
 		c.failedSlabs = append(c.failedSlabs, idx)
 	}
+}
+
+// buildFundRefusals flattens per-slab out-of-funds host sets into sorted
+// (slab, host) rows and per-host groupings. Input sets are already deduped
+// per pair by failure.
+func buildFundRefusals(perSlab map[int]map[string]struct{}) ([]outOfFundsRefusal, []hostFundRefusals) {
+	refusals := []outOfFundsRefusal{}
+	slabs := make([]int, 0, len(perSlab))
+	for slab := range perSlab {
+		slabs = append(slabs, slab)
+	}
+	sort.Ints(slabs)
+	for _, slab := range slabs {
+		hosts := make([]string, 0, len(perSlab[slab]))
+		for hk := range perSlab[slab] {
+			hosts = append(hosts, hk)
+		}
+		sort.Strings(hosts)
+		for _, hk := range hosts {
+			refusals = append(refusals, outOfFundsRefusal{SlabIndex: slab, HostKey: hk})
+		}
+	}
+	byHost := make(map[string][]int)
+	for _, r := range refusals {
+		byHost[r.HostKey] = append(byHost[r.HostKey], r.SlabIndex)
+	}
+	hostKeys := make([]string, 0, len(byHost))
+	for hk := range byHost {
+		hostKeys = append(hostKeys, hk)
+	}
+	sort.Strings(hostKeys)
+	perHost := make([]hostFundRefusals, 0, len(hostKeys))
+	for _, hk := range hostKeys {
+		slabs := byHost[hk]
+		sort.Ints(slabs)
+		perHost = append(perHost, hostFundRefusals{HostKey: hk, RefusalCount: len(slabs), SlabIndexes: slabs})
+	}
+	return refusals, perHost
 }
 
 func main() {
@@ -511,6 +569,7 @@ func main() {
 
 	attempted := shardsOK + len(events)
 	totalSlabs := len(slabsList)
+	fullShardReads := totalSlabs * minShardsPerSlab
 	reasons := []string{}
 	if aborted {
 		reasons = append(reasons, "aborted")
@@ -524,10 +583,16 @@ func main() {
 	if attempted > 0 && counts.Transport*100 >= attempted*maxTransportFailurePercent {
 		reasons = append(reasons, "too_many_transport_errors")
 	}
-	if attempted < totalSlabs*minShardsPerSlab {
+	if attempted < fullShardReads {
 		reasons = append(reasons, "too_few_shards_attempted")
 	}
 	valid := len(reasons) == 0
+	refusals, fundPerHost := buildFundRefusals(perSlabFunds)
+	fundRate := 0.0
+	if fullShardReads > 0 {
+		fundRate = float64(counts.OutOfFunds) / float64(fullShardReads)
+	}
+	passed := valid && counts.OutOfFunds == 0
 
 	cycleHosts := make(map[uint64]map[string]struct{})
 	cycleCounts := make(map[uint64]int)
@@ -582,10 +647,16 @@ func main() {
 		PeakFundSlabIndex:       peakFundSlabPtr,
 		PerHost:                 perHostList,
 		Limits: validityLimits{
-			MinShardsAttempted:         totalSlabs * minShardsPerSlab,
+			MinShardsAttempted:         fullShardReads,
 			MinShardsPerSlab:           minShardsPerSlab,
 			MaxTransportFailurePercent: maxTransportFailurePercent,
 		},
+		FullShardReads:          fullShardReads,
+		OutOfFundsRefusals:      refusals,
+		OutOfFundsDistinctHosts: len(fundPerHost),
+		OutOfFundsPerHost:       fundPerHost,
+		OutOfFundsPerFullShard:  fundRate,
+		Pass:                    passed,
 	}
 
 	if *reportPath != "" {
@@ -604,6 +675,8 @@ func main() {
 		key.String(), totalSlabs, shardsOK, len(events), counts.OutOfFunds)
 	fmt.Printf("peak_refusals_per_slab=%d peak_fund_refusals_per_slab=%d failed_slabs=%d valid=%v\n",
 		peakCount, peakFundCount, len(failedSlabs), valid)
+	fmt.Printf("full_shard_reads=%d out_of_funds_distinct_hosts=%d out_of_funds_per_full_shard_read=%.6f pass=%v\n",
+		fullShardReads, len(fundPerHost), fundRate, passed)
 	if duration > 0 {
 		fmt.Printf("read %.2f GiB in %s (%.2f MiB/s)\n", float64(total)/(1<<30), duration.Round(time.Millisecond),
 			float64(total)/duration.Seconds()/(1<<20))
