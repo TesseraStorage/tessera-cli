@@ -25,6 +25,7 @@ var (
 //	tessera topup <amount> --coin <code>    # another coin
 //	tessera topup <amount> --invoice        # hosted invoice link only
 //	tessera topup <amount> --card           # Airwallex hosted card page (USD)
+//	tessera topup <amount> --x402           # USDC on Base via x402 ($1 minimum)
 //	tessera topup <amount> --json           # machine-readable
 //	tessera topup <amount> --wait|--no-wait # control polling
 //	tessera topup --coins                   # list accepted coins
@@ -101,6 +102,8 @@ type topupRequest struct {
 	payCurrency string
 	invoice     bool
 	card        bool
+	x402        bool
+	x402Key     string
 	json        bool
 	wait        bool
 	noWait      bool
@@ -130,14 +133,24 @@ func parseTopupArgs(args []string) (topupRequest, error) {
 	if hasFlag(args, "--wallet") {
 		return topupRequest{}, errors.New("--wallet is not a tessera topup flag; create a deposit address with: tessera topup <amount>")
 	}
-	if hasFlag(args, "--x402") || hasFlag(args, "--payment") {
-		return topupRequest{}, errors.New("--x402 and --payment are not tessera topup flags; create a deposit address with: tessera topup <amount>")
+	if hasFlag(args, "--payment") && !hasFlag(args, "--x402") {
+		return topupRequest{}, errors.New("--payment is not a tessera topup flag; use --x402 for the 402/x402 rail")
 	}
 	if len(pos) != 1 {
-		return topupRequest{}, errors.New("usage: tessera topup <amount> [--asset <code>] [--invoice | --card] [--json] [--wait|--no-wait]")
+		return topupRequest{}, errors.New("usage: tessera topup <amount> [--asset <code>] [--invoice | --card | --x402] [--json] [--wait|--no-wait]")
 	}
 	req := topupRequest{amount: pos[0]}
-	if err := validateTopupAmount(req.amount); err != nil {
+	x402Key, err := topupValueFlag(args, "--x402-key")
+	if err != nil {
+		return topupRequest{}, err
+	}
+	req.x402 = hasFlag(args, "--x402") || x402Key != ""
+	req.x402Key = x402Key
+	floor := topupMinUSD
+	if req.x402 {
+		floor = topupMinUSDX402
+	}
+	if err := validateTopupAmount(req.amount, floor); err != nil {
 		return topupRequest{}, err
 	}
 	payCurrency, err := topupValueFlag(args, "--pay-currency")
@@ -174,6 +187,15 @@ func parseTopupArgs(args []string) (topupRequest, error) {
 	if req.card && req.payCurrency != "" {
 		return topupRequest{}, errors.New("--card pays in USD by card; drop --asset/--coin/--pay-currency")
 	}
+	if req.x402 && req.card {
+		return topupRequest{}, errors.New("--x402 and --card conflict: --card pays in USD on the card page; use one")
+	}
+	if req.x402 && req.invoice {
+		return topupRequest{}, errors.New("--x402 and --invoice conflict: --x402 pays USDC on Base directly; use one")
+	}
+	if req.x402 && req.payCurrency != "" {
+		return topupRequest{}, errors.New("--x402 pays USDC on Base in the challenge's network; drop --asset/--coin/--pay-currency")
+	}
 	req.json = hasFlag(args, "--json")
 	req.wait = hasFlag(args, "--wait")
 	req.noWait = hasFlag(args, "--no-wait")
@@ -197,36 +219,45 @@ func topupValueFlag(args []string, name string) (string, error) {
 	}
 	v, ok := flagValue(args, name)
 	if !ok || v == "" {
-		return "", fmt.Errorf("%s requires a value — usage: tessera topup <amount> [--asset <code>] [--invoice | --card] [--json] [--wait|--no-wait]", name)
+		return "", fmt.Errorf("%s requires a value — usage: tessera topup <amount> [--asset <code>] [--invoice | --card | --x402] [--json] [--wait|--no-wait]", name)
 	}
 	return v, nil
 }
 
-// Top-up range in USD, the same on every CLI method (deposit address,
-// browser invoice). The CLI enforces this floor even if the server floor
-// is lower. moneyd also enforces its own range (422 amount_out_of_range).
+// Top-up range in USD. $5 is the floor on every CLI method (deposit address,
+// browser invoice) except the 402/x402 rail (USDC on Base), whose server-side
+// floor is $1. The CLI enforces the floor for the chosen rail. moneyd also
+// enforces its own range (422 amount_out_of_range).
 const (
-	topupMinUSD = 5
-	topupMaxUSD = 10000
+	topupMinUSD     = 5
+	topupMinUSDX402 = 1
+	topupMaxUSD     = 10000
 )
 
 // topupRangeText is the one wording of the range used in help and errors.
 const topupRangeText = "between $5 and $10,000"
 
+// topupRangeTextX402 is the range wording when the 402/x402 rail applies.
+const topupRangeTextX402 = "between $1 and $10,000"
+
 // validateTopupAmount checks the amount locally before any request: a number
-// between $5 and $10,000 after rounding down to whole cents (as the server
-// does, so 4.999 is $4.99 and refused).
-func validateTopupAmount(amount string) error {
+// between floorUSD and $10,000 after rounding down to whole cents (as the
+// server does, so 4.999 is $4.99 and refused).
+func validateTopupAmount(amount string, floorUSD int) error {
+	rangeText := topupRangeText
+	if floorUSD == topupMinUSDX402 {
+		rangeText = topupRangeTextX402
+	}
 	if strings.TrimSpace(amount) == "" {
-		return errors.New("topup amount is required (USD) — usage: tessera topup <amount>  (" + topupRangeText + ")")
+		return errors.New("topup amount is required (USD) — usage: tessera topup <amount>  (" + rangeText + ")")
 	}
 	v, err := strconv.ParseFloat(amount, 64)
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-		return fmt.Errorf("topup amount %q is not a number (USD); top-ups are %s", amount, topupRangeText)
+		return fmt.Errorf("topup amount %q is not a number (USD); top-ups are %s", amount, rangeText)
 	}
 	cents := math.Floor(math.Round(v*1e6) / 1e4)
-	if cents < topupMinUSD*100 || cents > topupMaxUSD*100 {
-		return fmt.Errorf("topup amount $%s is out of range: top-ups are %s", strconv.FormatFloat(cents/100, 'f', 2, 64), topupRangeText)
+	if cents < float64(floorUSD)*100 || cents > topupMaxUSD*100 {
+		return fmt.Errorf("topup amount $%s is out of range: top-ups are %s", strconv.FormatFloat(cents/100, 'f', 2, 64), rangeText)
 	}
 	return nil
 }
@@ -253,6 +284,9 @@ func topupClient() (billingAPI, error) {
 // error otherwise; describeTopupError turns that error into the printed
 // guidance.
 func runTopup(api billingAPI, req topupRequest) error {
+	if req.x402 {
+		return runTopupX402(api, req)
+	}
 	if req.card {
 		return runTopupCard(api, req)
 	}
@@ -715,6 +749,8 @@ func describeTopupError(err error) string {
 		return "unknown_rail — the server does not support that payment rail"
 	case be.Status == http.StatusServiceUnavailable && be.Code == "payments_unconfigured":
 		return "payments_unconfigured — payments are not configured on the server yet; try again later"
+	case be.Status == http.StatusServiceUnavailable && be.Code == "hot_wallet_unfunded":
+		return "hot_wallet_unfunded — the server's settlement wallet is low on gas; nothing was charged, retry shortly"
 	case be.Status == http.StatusBadGateway && be.Code == "settlement_pending":
 		return fmt.Sprintf("settlement_pending — transaction %s has not confirmed yet and may still land; retry shortly or run 'tessera account'", topupField(be.Extra, "transaction"))
 	case be.Status == http.StatusBadGateway && be.Code == "missing_destination_tag":
@@ -829,6 +865,16 @@ func runTopupMinimums(req topupRequest) error {
 		cardMin = "unavailable right now"
 	}
 	fmt.Printf("  3. Card payment (--card, hosted Airwallex page): %s\n", cardMin)
+	if xr, ok := rails["x402"].(map[string]any); ok {
+		x402Min := fmt.Sprintf("$%.2f", float64(topupMinUSDX402))
+		if parsed, err := strconv.ParseFloat(fmt.Sprint(xr["minimum_usd"]), 64); err == nil && parsed > 0 {
+			x402Min = fmt.Sprintf("$%.2f", parsed)
+		}
+		if enabled, ok := xr["enabled"].(bool); ok && !enabled {
+			x402Min = "unavailable right now"
+		}
+		fmt.Printf("  4. x402 payment (--x402, USDC on Base from your own wallet): %s\n", x402Min)
+	}
 	fmt.Printf("A few coins have a higher processor minimum for a deposit address: tessera topup --minimums --asset <code>\n")
 	return nil
 }
@@ -959,8 +1005,8 @@ func resolveAssetCode(api billingAPI, code string) (string, error) {
 
 const topupHelp = `Usage: tessera topup <usd> [options]
 
-Add funds with a crypto deposit, a browser invoice, or a card payment.
-Top-ups are between $5 and $10,000.
+Add funds with a crypto deposit, a browser invoice, a card payment, or an
+x402 USDC payment. Top-ups are between $5 and $10,000 ($1 minimum with --x402).
 
   1. Deposit address in a coin you choose (default: USDC on Base).
        tessera topup 5                     # USDC on Base
@@ -980,11 +1026,21 @@ Top-ups are between $5 and $10,000.
      Open the printed card page and enter your card details. Apple Pay or
      Google Pay may also be offered, depending on the browser and country.
 
+  4. x402 payment (USDC on Base, $1 minimum, one call, no browser):
+       tessera topup 1 --x402
+     Pays with USDC from your own EVM wallet. The wallet key is read from
+     --x402-key 0x... or $TESSERA_X402_PRIVATE_KEY and never leaves this
+     machine except as a signed authorization. The server settles the
+     transfer and credits the balance in the same call.
+
 Options:
   --asset <code>   coin for a deposit address (alias: --coin, --pay-currency);
                    a bare ticker like 'usdt' lists its networks
   --invoice        hosted browser invoice instead of an address
   --card           pay by card on the Airwallex hosted page (USD, $5 minimum)
+  --x402           pay with USDC on Base over the x402 scheme ($1 minimum)
+  --x402-key <0x..> EVM wallet key for --x402 (default: $TESSERA_X402_PRIVATE_KEY;
+                   never printed; implies --x402)
   --json           one machine-readable JSON document
   --wait|--no-wait poll until paid (default on an interactive terminal)
   --no-qr          do not print a QR code
@@ -1006,7 +1062,8 @@ Discover:
   tessera topup --coins                   # every accepted coin
   tessera topup --minimums [--asset <c>]  # the range, and a coin's minimum
 
-Amounts outside $5-$10,000, or below a coin's processor minimum for a deposit
-address, are refused before anything is created.
+Amounts outside $5-$10,000 ($1-$10,000 with --x402), or below a coin's
+processor minimum for a deposit address, are refused before anything is
+created.
 Times are shown in your local time zone.
 `

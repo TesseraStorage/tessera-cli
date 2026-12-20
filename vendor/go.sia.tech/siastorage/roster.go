@@ -16,49 +16,29 @@ import (
 )
 
 const (
-	// uploadHostMargin is how many spare hosts an upload keeps above the
-	// shards in one slab. Production slabs use 30 shards, so the upload
-	// refetches once fewer than 30+uploadHostMargin hosts are usable.
-	// The indexer is still asked for the same host list it already returns.
 	uploadHostMargin = 5
 
-	// hostListMinGap is the shortest time between GET /hosts refetches
-	// inside one upload. The application API does not publish a per-route
-	// limiter; the edge in front of the indexer answers 429 when a client
-	// polls the list. A 429 waits hostListRateLimitWait instead.
 	hostListMinGap = 10 * time.Second
 
-	// hostListRateLimitWait is how long a refetch waits after HTTP 429.
-	// The client does not receive a Retry-After header from the indexer
-	// client, so the wait is fixed.
 	hostListRateLimitWait = 30 * time.Second
 
-	// pinRetryWindow is how long PinSlabs and the final PinObject keep
-	// retrying through an indexer restart. Autodeploys bounce indexd for
-	// a couple of minutes; the save has to outlast that.
 	pinRetryWindow = 3 * time.Minute
 
 	hostBackoffCap = 2 * time.Minute
 )
 
-// hostBackoffBase is the first cooldown after a host exhausts its immediate
-// attempts. Later cooldowns double until hostBackoffCap. Tests shorten it.
 var hostBackoffBase = 2 * time.Second
 
-// pinRetryBase is the first pause between indexer save retries. Later
-// pauses double until 30s, and the whole sequence stops at pinRetryWindow.
 var pinRetryBase = time.Second
 
-// HostDropout is one host taken out of an upload's usable set.
 type HostDropout struct {
 	HostKey   types.PublicKey
 	SlabIndex int
 	Kind      ShardFailureKind
-	// Reason is the underlying error text.
+
 	Reason  string
 	Backoff time.Duration
-	// Fatal is set when the host failed for lack of funds or account
-	// balance. Those hosts are not cooled back in.
+
 	Fatal bool
 }
 
@@ -66,10 +46,6 @@ type coolState struct {
 	until time.Time
 }
 
-// hostRoster is the upload-wide set of hosts. A transient failure cools a
-// host; it comes back after an exponential backoff. A payment failure removes
-// it for the rest of the upload. When usable hosts fall below the slab's
-// shard count plus uploadHostMargin, the roster refetches and merges.
 type hostRoster struct {
 	mu          sync.Mutex
 	now         func() time.Time
@@ -116,8 +92,7 @@ func (s *SDK) newUploadRoster(onDrop func(HostDropout)) *hostRoster {
 			for i, h := range added {
 				keys[i] = h.PublicKey
 			}
-			// A new host that cannot be warmed is still usable. The write
-			// path dials it itself.
+
 			_ = s.warmConnections(ctx, keys)
 		}
 		return list, nil
@@ -128,8 +103,6 @@ func (s *SDK) newUploadRoster(onDrop func(HostDropout)) *hostRoster {
 	return r
 }
 
-// seed records the hosts already fetched for this upload. They are marked
-// handed so a refetch does not feed the same hosts back as if they were new.
 func (r *hostRoster) seed(list []hosts.HostInfo) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -142,8 +115,6 @@ func (r *hostRoster) seed(list []hosts.HostInfo) {
 	}
 }
 
-// allow drops hosts that are fatal or still cooling. The order of the rest
-// is preserved.
 func (r *hostRoster) allow(keys []types.PublicKey) []types.PublicKey {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -168,8 +139,6 @@ func (r *hostRoster) blockedLocked(h types.PublicKey, now time.Time) bool {
 	return false
 }
 
-// penalize records a dropout. A funds error is fatal for this upload. Any
-// other error cools the host and hands it back after backoff.
 func (r *hostRoster) penalize(host types.PublicKey, slab int, err error) HostDropout {
 	kind, fatal := classifyHostErr(err)
 	d := HostDropout{
@@ -199,10 +168,6 @@ func (r *hostRoster) penalize(host types.PublicKey, slab int, err error) HostDro
 	return d
 }
 
-// replenish returns hosts the slab pool does not have yet: cooldowns that
-// have expired, and hosts merged from a refetch. need is the shard count
-// plus uploadHostMargin. A refetch runs only while usable hosts are below
-// need and the gap since the previous list has elapsed.
 func (r *hostRoster) replenish(ctx context.Context, need int) (added []types.PublicKey, wait time.Duration, err error) {
 	r.mu.Lock()
 	added = r.reclaimLocked()
@@ -246,8 +211,6 @@ func (r *hostRoster) replenish(ctx context.Context, need int) (added []types.Pub
 	return nil, 0, nil
 }
 
-// giveUpErr is the error to return when a slab cannot place another shard
-// and nothing is coming back from cooldown.
 func (r *hostRoster) giveUpErr(total int) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -380,8 +343,6 @@ func errString(err error) string {
 	return err.Error()
 }
 
-// classifyHostErr classifies an upload failure the same way a download
-// classifies a read, and reports whether the host must not be retried.
 func classifyHostErr(err error) (ShardFailureKind, bool) {
 	if err == nil {
 		return ShardFailureUnknown, false
@@ -392,8 +353,6 @@ func classifyHostErr(err error) (ShardFailureKind, bool) {
 	return classifyReadErr(err), false
 }
 
-// fatalHostErr reports a failure caused by funds or account balance.
-// Timeouts, dial errors, and other host refusals are not fatal.
 func fatalHostErr(err error) bool {
 	if err == nil {
 		return false
@@ -430,9 +389,6 @@ func rateLimited(err error) bool {
 	return strings.Contains(err.Error(), "HTTP 429")
 }
 
-// transientIndexerErr reports an indexer save that is worth retrying through
-// a restart: the connection failed, or the server was briefly unavailable.
-// Payment, validation, and not-found responses are not retried.
 func transientIndexerErr(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
