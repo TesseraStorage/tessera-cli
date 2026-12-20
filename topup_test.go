@@ -88,7 +88,7 @@ func assertNoSecrets(t *testing.T, out string, secrets ...string) {
 // such as --pay-currency must be known to takesValue so their arguments
 // are not treated as positional amounts.
 func TestTopupValueFlagsRegistered(t *testing.T) {
-	for _, flag := range []string{"--pay-currency", "--coin", "--asset"} {
+	for _, flag := range []string{"--pay-currency", "--coin", "--asset", "--x402-key"} {
 		if !takesValue(flag) {
 			t.Errorf("takesValue(%q) = false; positional() would swallow its value", flag)
 		}
@@ -97,14 +97,27 @@ func TestTopupValueFlagsRegistered(t *testing.T) {
 
 func TestValidateTopupAmountRange(t *testing.T) {
 	for _, ok := range []string{"5", "12.50", "10000", "1e3", "5.", "5.009"} {
-		if err := validateTopupAmount(ok); err != nil {
+		if err := validateTopupAmount(ok, topupMinUSD); err != nil {
 			t.Errorf("validateTopupAmount(%q) = %v, want nil", ok, err)
 		}
 	}
 	for _, bad := range []string{"", " ", "0", "-1", "abc", "5usd", "NaN", "Inf", "+Inf", "-Inf", "0.01", ".5", "4.99", "4.999", "10000.01"} {
-		if err := validateTopupAmount(bad); err == nil {
+		if err := validateTopupAmount(bad, topupMinUSD); err == nil {
 			t.Errorf("validateTopupAmount(%q) = nil, want an error", bad)
 		}
+	}
+	// The x402 rail has its own $1 floor and must still refuse sub-dollar
+	// amounts and amounts above the shared ceiling.
+	if err := validateTopupAmount("1", topupMinUSDX402); err != nil {
+		t.Errorf("x402 floor: validateTopupAmount(1) = %v, want nil", err)
+	}
+	for _, bad := range []string{"0.99", "0", "0.999", "10000.01"} {
+		if err := validateTopupAmount(bad, topupMinUSDX402); err == nil {
+			t.Errorf("x402 floor: validateTopupAmount(%q) = nil, want an error", bad)
+		}
+	}
+	if err := validateTopupAmount("1", topupMinUSD); err == nil {
+		t.Error("$1 must be refused without --x402")
 	}
 }
 
@@ -120,6 +133,8 @@ func TestParseTopupArgs(t *testing.T) {
 		{"space-form pay-currency", []string{"12.50", "--pay-currency", "btc"}, topupRequest{amount: "12.50", payCurrency: "btc"}},
 		{"equals-form pay-currency", []string{"--pay-currency=btc", "12.50"}, topupRequest{amount: "12.50", payCurrency: "btc"}},
 		{"invoice", []string{"12.50", "--invoice"}, topupRequest{amount: "12.50", invoice: true}},
+		{"x402", []string{"1", "--x402"}, topupRequest{amount: "1", x402: true}},
+		{"x402 equals-form key", []string{"1", "--x402-key=0x" + strings.Repeat("11", 32)}, topupRequest{amount: "1", x402: true, x402Key: "0x" + strings.Repeat("11", 32)}},
 	}
 	for _, tc := range valid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -144,8 +159,12 @@ func TestParseTopupArgs(t *testing.T) {
 		{"non-numeric amount", []string{"five"}},
 		{"two positionals", []string{"5", "6"}},
 		{"removed wallet flag", []string{"5", "--wallet"}},
-		{"removed x402 flag", []string{"5", "--x402"}},
+		{"x402 below its own floor", []string{"0.50", "--x402"}},
 		{"removed payment flag", []string{"5", "--payment", "xxx"}},
+		{"x402 with card", []string{"5", "--x402", "--card"}},
+		{"x402 with invoice", []string{"5", "--x402", "--invoice"}},
+		{"x402 with a coin", []string{"5", "--x402", "--asset", "btc"}},
+		{"x402-key without value", []string{"5", "--x402", "--x402-key"}},
 		{"pay-currency without value", []string{"5", "--pay-currency"}},
 		{"empty pay-currency", []string{"5", "--pay-currency="}},
 	}

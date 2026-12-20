@@ -50,6 +50,10 @@ github.com/cloudwego/base64x/internal/native
 github.com/cloudwego/base64x/internal/native/avx2
 github.com/cloudwego/base64x/internal/native/sse
 github.com/cloudwego/base64x/internal/rt
+# github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
+## explicit; go 1.17
+github.com/decred/dcrd/dcrec/secp256k1/v4
+github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa
 # github.com/dunglas/httpsfv v1.1.1
 ## explicit; go 1.14
 github.com/dunglas/httpsfv
@@ -197,6 +201,7 @@ golang.org/x/crypto/hkdf
 golang.org/x/crypto/internal/alias
 golang.org/x/crypto/internal/poly1305
 golang.org/x/crypto/poly1305
+golang.org/x/crypto/sha3
 # golang.org/x/net v0.63.0
 ## explicit; go 1.26.0
 golang.org/x/net/bpf

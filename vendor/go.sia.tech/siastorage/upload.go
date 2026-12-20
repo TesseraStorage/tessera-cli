@@ -591,9 +591,7 @@ func (su *shardUpload) waitHost(ctx context.Context) (types.PublicKey, func(), i
 	if su.roster == nil {
 		return types.PublicKey{}, nil, 0, ErrNoMoreHosts
 	}
-	// Several shards can wait on the same cooled hosts. The first replenish
-	// takes them; the others have to pick again after that admit, and they
-	// also have to wait out a cooldown the margin check did not report.
+
 	idle := 0
 	for {
 		if err := ctx.Err(); err != nil {

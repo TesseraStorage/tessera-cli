@@ -119,8 +119,10 @@ func TestParseTopupDirectFlags(t *testing.T) {
 	invalid := [][]string{
 		{"12.50", "--wait", "--no-wait"},
 		{"12.50", "--wallet"},
-		{"12.50", "--x402"},
+		{"0.50", "--x402"},
 		{"12.50", "--payment", "xxx"},
+		{"12.50", "--x402", "--invoice"},
+		{"12.50", "--x402", "--card"},
 		{"12.50", "--coin", "btc", "--pay-currency", "eth"},
 	}
 	for _, args := range invalid {
