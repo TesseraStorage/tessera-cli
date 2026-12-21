@@ -176,6 +176,51 @@ func creditIsZero(s string) bool {
 	return s == "" || (err == nil && f == 0)
 }
 
+// starterCreditStatus reads the server's starter-credit fields from a
+// GET /account response (moneyd account.py: starter_credit_usd,
+// starter_credit_expires_at). ok is false when the server did not send them
+// (older server, or the account never received the grant), so callers add
+// nothing. The server reports an expired or revoked grant as "0.00" with its
+// original expiry; active is false then.
+func starterCreditStatus(acct map[string]any) (usd, expiresAt string, ok bool) {
+	if acct == nil {
+		return "", "", false
+	}
+	usd = accountBalanceUSD(acct, "starter_credit_usd")
+	expiresAt = accountString(acct, "starter_credit_expires_at")
+	if usd == "" || expiresAt == "" {
+		return "", "", false
+	}
+	return usd, expiresAt, true
+}
+
+// addStarterCreditJSON adds the starter-credit fields to status --json when
+// the server supplied them. Additive only: older servers that omit the fields
+// produce the same output as before.
+func addStarterCreditJSON(out map[string]any, acct map[string]any) {
+	usd, expiresAt, ok := starterCreditStatus(acct)
+	if !ok {
+		return
+	}
+	out["starter_credit_usd"] = usd
+	out["starter_credit_expires_at"] = expiresAt
+}
+
+// starterCreditLine is the human status line for an active starter credit:
+// the balance line shows the $5.00, but not where it came from or when it
+// lapses. Empty when the credit is absent, spent, or expired.
+func starterCreditLine(acct map[string]any) string {
+	usd, expiresAt, ok := starterCreditStatus(acct)
+	if !ok || creditIsZero(usd) {
+		return ""
+	}
+	when := expiresAt
+	if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(expiresAt)); err == nil {
+		when = localStamp(t, false)
+	}
+	return fmt.Sprintf("Starter credit: %s (one-time; expires %s)", signedMoney(usd), when)
+}
+
 // technicalValidationSummary is the locked wording for the zero-balance
 // allowance (CLI wording pass, 2026-11-06). No timer, no "free trial".
 const technicalValidationSummary = "Technical validation: one upload of up to 40 MiB and one download. " +

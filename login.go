@@ -1219,6 +1219,7 @@ func cmdStatus(args ...string) {
 		if id := accountString(billingAcct, "billing_id"); id != "" {
 			out["account_id"] = id
 		}
+		addStarterCreditJSON(out, billingAcct)
 		emitJSON(out)
 		return
 	}
@@ -1230,6 +1231,9 @@ func cmdStatus(args ...string) {
 	if v := buildTrialView(billingAcct); v != nil {
 		fmt.Printf("Balance:   %s\n", signedMoney(v.BalanceUSD))
 		printTrialBlock(v, "", 10)
+	}
+	if line := starterCreditLine(billingAcct); line != "" {
+		fmt.Println(line)
 	}
 	// "Host funding ready: true" read as "this upload will not wait", which is
 	// not what the flag means. Say whether the account is funded. The JSON
