@@ -342,8 +342,13 @@ func unmountPath(mountpoint string, opts unmountOpts) error {
 		return err
 	}
 	if !ok {
-		// Still try an OS unmount so a leftover kernel mount can be cleared.
-		if err := osUnmount("auto", mountpoint); err != nil {
+		// A leftover kernel mount with no Tessera record can still be cleared.
+		// A path that was never mounted must keep the existing clear error.
+		present, presentErr := anyMountPresent(mountpoint)
+		if presentErr == nil && !present {
+			return fmt.Errorf("no active Tessera mount at %s", mountpoint)
+		}
+		if err := unmountOS("auto", mountpoint); err != nil {
 			return fmt.Errorf("no active Tessera mount at %s", mountpoint)
 		}
 		fmt.Printf("Unmounted %s.\n", mountpoint)
@@ -402,12 +407,13 @@ func unmountPath(mountpoint string, opts unmountOpts) error {
 		}
 	}
 
-	var detachErr error
-	if rec.Protocol == "fuse" || rec.Protocol == "nfs" || rec.Protocol == "webdav" {
-		detachErr = osUnmount(rec.Protocol, rec.Mountpoint)
-	} else {
-		detachErr = osUnmount("auto", rec.Mountpoint)
+	protocol := rec.Protocol
+	if protocol != "fuse" && protocol != "nfs" && protocol != "webdav" {
+		protocol = "auto"
 	}
+	// The daemon often detaches the kernel mount itself before exiting.
+	// Skip a second unmount when the mount table no longer lists it.
+	detachErr := detachTrackedMount(protocol, rec.Mountpoint, mountpoint)
 
 	left := countStagingPayloads(stagingDir)
 	if rec.CacheDir != "" {

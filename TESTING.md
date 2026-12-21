@@ -51,6 +51,9 @@ These cover the parts where a mistake costs data:
 | `TestCloseDrainsBurstWritesAndClearsStaging` / `TestBurstUploadsRunInParallelWithoutIndexLockErrors` | Rapid writes upload through a bounded worker pool, index commits stay serialized, and `Close` drains staging |
 | `TestSamePathWritesStayOrdered` / `TestCloseResetsDrainDeadlineWhenUploadsProgress` / `TestLeftoverStagingFilesRecoverOnNextMount` | Same-path writes keep the latest content, a healthy drain is not cut off while uploads progress, and leftover staging is recovered on remount |
 | `TestUnmountReportsLeftoverStagingAndDoesNotSucceedSilently` / `TestUnmountForceTimesOutWithUnsyncedWarning` | `tessera unmount` never exits 0 while staged files remain unsynced |
+| `TestUnmountSucceedsWhenDaemonAlreadyDetached` / `TestUnmountFUSEAlreadyDetachedSucceeds` | A clean daemon exit that already detached the kernel mount is success, including when `fusermount3` would report the path missing from mtab |
+| `TestUnmountFailsWhenStillMountedAndDetachFails` / `TestUnmountUntrackedNeverMountedPathErrors` | Unmount still fails when the mount is present and detach fails, and an untracked never-mounted path still errors |
+| `TestPathIsMountedRootAndOrdinaryDirectory` / `TestPathIsMountedSeesLiveFUSEMount` | Mount-table checks follow cleaned paths and symlinks on Linux, macOS, and Windows |
 | `TestNFSMountOptionsLinuxVsDarwin` | Linux NFS uses `nolock` and `addr=127.0.0.1`; macOS keeps `nolocks` |
 
 ### Billing commands (fake `billingAPI`, no network)

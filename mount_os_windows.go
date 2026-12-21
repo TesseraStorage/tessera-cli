@@ -18,10 +18,16 @@ func osMount(protocol, addr, mountpoint string, allowOther bool) error {
 }
 
 func osUnmount(protocol, mountpoint string) error {
+	if present, err := pathIsMounted(mountpoint); err == nil && !present {
+		return nil
+	}
 	drive := windowsDrive(mountpoint)
 	cmd := exec.Command("net", "use", drive, "/delete", "/y")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if present, checkErr := pathIsMounted(mountpoint); checkErr == nil && !present {
+			return nil
+		}
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
 			msg = err.Error()
