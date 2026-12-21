@@ -57,16 +57,37 @@ func mountNFS(addr, mountpoint string) error {
 }
 
 func unmountFUSE(mountpoint string) error {
+	var last error
 	for _, bin := range []string{"fusermount3", "fusermount"} {
 		if _, err := exec.LookPath(bin); err == nil {
 			if out, err := exec.Command(bin, "-u", mountpoint).CombinedOutput(); err == nil {
 				return nil
-			} else if len(out) > 0 {
-				_ = out
+			} else {
+				last = fmt.Errorf("%s -u %s: %s", bin, mountpoint, strings.TrimSpace(string(out)))
+			}
+			if out, err := exec.Command(bin, "-uz", mountpoint).CombinedOutput(); err == nil {
+				return nil
+			} else if last == nil {
+				last = fmt.Errorf("%s -uz %s: %s", bin, mountpoint, strings.TrimSpace(string(out)))
 			}
 		}
 	}
-	return unmountGeneric(mountpoint)
+	if err := unmountGeneric(mountpoint); err == nil {
+		return nil
+	} else if last == nil {
+		last = err
+	}
+	cmd := exec.Command("umount", "-l", mountpoint)
+	if out, err := cmd.CombinedOutput(); err == nil {
+		return nil
+	} else if last == nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		last = fmt.Errorf("could not unmount %s: %s", mountpoint, msg)
+	}
+	return last
 }
 
 func unmountGeneric(mountpoint string) error {

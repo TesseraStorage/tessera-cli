@@ -380,14 +380,18 @@ and writes are uploaded when an application closes the file.
   --allow-other         Let other users access a FUSE mount
   --webdav-addr <addr>  Serve WebDAV on this address (Windows / headless)
   --persist-cache       Keep the read cache after unmount
+  --drain-timeout <d>   How long unmount waits for uploads that are still progressing (default 5m)
   --status              List active mounts
 
 Linux uses FUSE when /dev/fuse is available, otherwise a local NFS server.
 macOS uses the built-in NFS client. Windows maps a drive with WebDAV.
 `,
-	"unmount": `Usage: {exe} unmount <mountpoint>
+	"unmount": `Usage: {exe} unmount <mountpoint> [--force] [--drain-timeout <d>]
 
-Unmount a Tessera drive started with 'tessera mount'.
+Unmount a Tessera drive started with 'tessera mount'. Pending staged uploads
+are drained first. If files remain unsynced, unmount reports them and exits
+non-zero. --force stops waiting, still detaches the kernel mount, and reports
+any leftover staging files.
 `,
 	"config": `Usage: {exe} config [--json]
        {exe} config --trash-retention <days>   (negative turns the trash off; 0 or more keeps it on)

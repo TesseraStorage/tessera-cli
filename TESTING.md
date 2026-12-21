@@ -48,7 +48,9 @@ These cover the parts where a mistake costs data:
 | `TestFUSEMountSmoke` | Real FUSE mount on Linux; skipped when `/dev/fuse` is missing |
 | `TestFUSEFlushKeepsHandleWritable` / `TestFUSEMountDupCloseWriteAndOverwrite` | FUSE `Flush` must not close the handle; `dup` + `close` + `write` still works |
 | `TestFUSESetattrTruncateAndAttrs` / `TestTruncateToZeroAndNonZero` | Truncate via Setattr/`os.truncate`, overwrite with `O_TRUNC`, and sane `Nlink`/`Uid`/`Atime` |
-| `TestCloseDrainsBurstWritesAndClearsStaging` / `TestBurstWritesSerializeUploadsAgainstIndexLock` | Rapid writes upload through a serialized queue, and `Close` drains staging |
+| `TestCloseDrainsBurstWritesAndClearsStaging` / `TestBurstUploadsRunInParallelWithoutIndexLockErrors` | Rapid writes upload through a bounded worker pool, index commits stay serialized, and `Close` drains staging |
+| `TestSamePathWritesStayOrdered` / `TestCloseResetsDrainDeadlineWhenUploadsProgress` / `TestLeftoverStagingFilesRecoverOnNextMount` | Same-path writes keep the latest content, a healthy drain is not cut off while uploads progress, and leftover staging is recovered on remount |
+| `TestUnmountReportsLeftoverStagingAndDoesNotSucceedSilently` / `TestUnmountForceTimesOutWithUnsyncedWarning` | `tessera unmount` never exits 0 while staged files remain unsynced |
 | `TestNFSMountOptionsLinuxVsDarwin` | Linux NFS uses `nolock` and `addr=127.0.0.1`; macOS keeps `nolocks` |
 
 ### Billing commands (fake `billingAPI`, no network)

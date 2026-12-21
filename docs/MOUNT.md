@@ -13,7 +13,8 @@ tessera unmount <mountpoint>
 
 Options: `--read-only`, `--cache-size` (default 512MB), `--poll-interval`
 (default 5s), `--protocol auto|nfs|fuse|webdav`, `--daemon`, `--allow-other`,
-`--webdav-addr`, `--persist-cache`.
+`--webdav-addr`, `--persist-cache`, `--drain-timeout` (default 5m).
+`tessera unmount` also accepts `--force` and `--drain-timeout`.
 
 Active mounts are recorded under `~/.tessera/mounts/`.
 
@@ -48,6 +49,12 @@ WebDAV without mapping a drive.
 - Empty folders are kept with `.tessera-folders/v1/` placeholders.
 - Reads use ranged downloads and a bounded local cache.
 - Writes go to a staging file and upload on close. Rapid saves are coalesced.
+  A bounded pool uploads different files in parallel; only the local index
+  commit is serialized. Two writes to the same path stay ordered.
+- `tessera unmount` waits for pending uploads, resetting the drain deadline
+  whenever a file finishes. If files remain unsynced it reports the count and
+  exits non-zero, and still detaches the kernel mount. `--force` skips the
+  wait. Leftover staging files are recovered on the next `tessera mount`.
 - Delete moves the object to `.tessera-trash/<sha8>/<path>`, matching
   `tessera delete`.
 - Rename re-pins metadata and does not re-upload the bytes.
