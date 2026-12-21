@@ -395,6 +395,7 @@ func usageBillingJSON(acct map[string]any, cost bool) map[string]any {
 		out["last_metered_at"] = v
 	}
 	out["size_note"] = strings.Join(sizeExplanation, " ")
+	addStarterCreditJSON(out, acct)
 	if v := buildTrialView(acct); v != nil {
 		out["trial"] = v
 	}
@@ -429,6 +430,9 @@ func printUsageBilling(acct map[string]any, cost bool) {
 		balance = "$" + balance
 	}
 	field("balance", balance)
+	if line := starterCreditLine(acct); line != "" {
+		fmt.Printf("  %s\n", line)
+	}
 	field("days left", daysLeftField(acct))
 	if label, ok := lastMeteredLabel(acct); ok {
 		field("last metered", label)

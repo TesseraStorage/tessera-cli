@@ -327,3 +327,54 @@ func TestStarterCreditSpentOrExpired(t *testing.T) {
 		t.Errorf("spent credit line = %q; want empty", line)
 	}
 }
+
+// TestStarterCreditAccountAndUsageHuman: the account table and the usage
+// billing block show the same active-credit line as status (starterCreditLine),
+// and stay silent when the credit is absent or spent/expired. usage --json
+// gains the same two additive keys only when the server sends them.
+func TestStarterCreditAccountAndUsageHuman(t *testing.T) {
+	expires := "2027-01-20T01:50:21+00:00"
+	active := map[string]any{
+		"billing_id":                "TESS-1",
+		"status":                    "active",
+		"balance_usd":               "5.00",
+		"starter_credit_usd":        "5.00",
+		"starter_credit_expires_at": expires,
+	}
+	spent := map[string]any{
+		"billing_id":                "TESS-1",
+		"status":                    "active",
+		"balance_usd":               "0.00",
+		"starter_credit_usd":        "0.00",
+		"starter_credit_expires_at": expires,
+	}
+	wantLine := starterCreditLine(active)
+	if wantLine == "" {
+		t.Fatal("starterCreditLine(active) is empty")
+	}
+	acctOut := captureStdout(t, func() { printAccountTable(active, "agent") })
+	if !strings.Contains(acctOut, wantLine) {
+		t.Errorf("account table missing %q:\n%s", wantLine, acctOut)
+	}
+	if got := captureStdout(t, func() { printAccountTable(spent, "agent") }); strings.Contains(got, "Starter credit") {
+		t.Errorf("spent credit still shown in account table:\n%s", got)
+	}
+	usageOut := captureStdout(t, func() { printUsageBilling(active, false) })
+	if !strings.Contains(usageOut, wantLine) {
+		t.Errorf("usage billing block missing %q:\n%s", wantLine, usageOut)
+	}
+	if got := captureStdout(t, func() { printUsageBilling(spent, false) }); strings.Contains(got, "Starter credit") {
+		t.Errorf("spent credit still shown in usage billing:\n%s", got)
+	}
+	j := usageBillingJSON(active, false)
+	if j["starter_credit_usd"] != "5.00" || j["starter_credit_expires_at"] != expires {
+		t.Errorf("usage --json billing = %v", j)
+	}
+	js := usageBillingJSON(spent, false)
+	if js["starter_credit_usd"] != "0.00" || js["starter_credit_expires_at"] != expires {
+		t.Errorf("spent usage --json billing = %v", js)
+	}
+	if _, ok := usageBillingJSON(map[string]any{"balance_usd": "1.00"}, false)["starter_credit_usd"]; ok {
+		t.Errorf("absent starter credit added a key")
+	}
+}
