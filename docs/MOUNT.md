@@ -53,7 +53,8 @@ WebDAV without mapping a drive.
   commit is serialized. Two writes to the same path stay ordered.
 - `tessera unmount` waits for pending uploads, resetting the drain deadline
   whenever a file finishes. If files remain unsynced it reports the count and
-  exits non-zero, and still detaches the kernel mount. `--force` skips the
+  exits non-zero, and still detaches the kernel mount. If the daemon already
+  detached the mount after a clean drain, unmount succeeds. `--force` skips the
   wait. Leftover staging files are recovered on the next `tessera mount`.
 - Delete moves the object to `.tessera-trash/<sha8>/<path>`, matching
   `tessera delete`.

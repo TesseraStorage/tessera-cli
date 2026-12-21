@@ -33,6 +33,11 @@ func osUnmount(protocol, mountpoint string) error {
 	}
 }
 
+func unmountAlreadyDetached(mountpoint string) bool {
+	present, err := pathIsMounted(mountpoint)
+	return err == nil && !present
+}
+
 func mountNFS(addr, mountpoint string) error {
 	port := nfsPort(addr)
 	opts := nfsMountOptions(runtime.GOOS, port)
@@ -57,6 +62,9 @@ func mountNFS(addr, mountpoint string) error {
 }
 
 func unmountFUSE(mountpoint string) error {
+	if unmountAlreadyDetached(mountpoint) {
+		return nil
+	}
 	var last error
 	for _, bin := range []string{"fusermount3", "fusermount"} {
 		if _, err := exec.LookPath(bin); err == nil {
@@ -65,10 +73,16 @@ func unmountFUSE(mountpoint string) error {
 			} else {
 				last = fmt.Errorf("%s -u %s: %s", bin, mountpoint, strings.TrimSpace(string(out)))
 			}
+			if unmountAlreadyDetached(mountpoint) {
+				return nil
+			}
 			if out, err := exec.Command(bin, "-uz", mountpoint).CombinedOutput(); err == nil {
 				return nil
 			} else if last == nil {
 				last = fmt.Errorf("%s -uz %s: %s", bin, mountpoint, strings.TrimSpace(string(out)))
+			}
+			if unmountAlreadyDetached(mountpoint) {
+				return nil
 			}
 		}
 	}
@@ -76,6 +90,9 @@ func unmountFUSE(mountpoint string) error {
 		return nil
 	} else if last == nil {
 		last = err
+	}
+	if unmountAlreadyDetached(mountpoint) {
+		return nil
 	}
 	cmd := exec.Command("umount", "-l", mountpoint)
 	if out, err := cmd.CombinedOutput(); err == nil {
@@ -87,10 +104,16 @@ func unmountFUSE(mountpoint string) error {
 		}
 		last = fmt.Errorf("could not unmount %s: %s", mountpoint, msg)
 	}
+	if unmountAlreadyDetached(mountpoint) {
+		return nil
+	}
 	return last
 }
 
 func unmountGeneric(mountpoint string) error {
+	if unmountAlreadyDetached(mountpoint) {
+		return nil
+	}
 	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" {
 		cmd = exec.Command("diskutil", "unmount", mountpoint)
@@ -99,10 +122,16 @@ func unmountGeneric(mountpoint string) error {
 		} else {
 			_ = out
 		}
+		if unmountAlreadyDetached(mountpoint) {
+			return nil
+		}
 	}
 	cmd = exec.Command("umount", mountpoint)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if unmountAlreadyDetached(mountpoint) {
+			return nil
+		}
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
 			msg = err.Error()
