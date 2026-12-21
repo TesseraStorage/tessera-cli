@@ -21,7 +21,10 @@ func osUnmount(protocol, mountpoint string) error {
 	if present, err := pathIsMounted(mountpoint); err == nil && !present {
 		return nil
 	}
-	drive := windowsDrive(mountpoint)
+	drive, ok := windowsDriveRoot(mountpoint)
+	if !ok {
+		drive = windowsDrive(mountpoint)
+	}
 	cmd := exec.Command("net", "use", drive, "/delete", "/y")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
