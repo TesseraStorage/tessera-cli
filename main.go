@@ -168,6 +168,10 @@ func main() {
 		cmdConfig(args)
 	case "sync":
 		cmdSync(args)
+	case "mount":
+		cmdMount(args)
+	case "unmount", "umount":
+		cmdUnmount(args)
 	case "folder":
 		cmdFolder(args)
 	case "service":
@@ -361,6 +365,30 @@ Show this machine's local file index (a cache of your file list), or rebuild
 it from the network with --rebuild. Commands that change files rebuild it on
 their own; this is only needed if it looks out of date.
 `,
+	"mount": `Usage: {exe} mount [remote-prefix] <mountpoint> [options]
+       {exe} mount --status
+       {exe} unmount <mountpoint>
+
+Mount Tessera files as a local folder or drive. Files are read on demand
+and writes are uploaded when an application closes the file.
+
+  --read-only           Do not allow writes
+  --cache-size <size>   Local read cache (default 512MB)
+  --poll-interval <d>   How often to look for remote changes (default 5s)
+  --protocol <p>        auto, nfs, fuse, or webdav
+  --daemon              Run in the background
+  --allow-other         Let other users access a FUSE mount
+  --webdav-addr <addr>  Serve WebDAV on this address (Windows / headless)
+  --persist-cache       Keep the read cache after unmount
+  --status              List active mounts
+
+Linux uses FUSE when /dev/fuse is available, otherwise a local NFS server.
+macOS uses the built-in NFS client. Windows maps a drive with WebDAV.
+`,
+	"unmount": `Usage: {exe} unmount <mountpoint>
+
+Unmount a Tessera drive started with 'tessera mount'.
+`,
 	"config": `Usage: {exe} config [--json]
        {exe} config --trash-retention <days>   (negative turns the trash off; 0 or more keeps it on)
        {exe} config --update-check on|off
@@ -470,7 +498,9 @@ More:
   {exe} version                 Print this build's version
   {exe} update [--check]        Install the latest release (SHA256SUMS-verified;
                              --check only reports)
-  {exe} sync                    Keep registered folders in step with Tessera
+	{exe} sync                    Keep registered folders in step with Tessera
+  {exe} mount [prefix] <dir>    Mount Tessera files as a local drive
+  {exe} unmount <dir>           Unmount a Tessera drive
   {exe} folder                  A normal folder that stays in sync
   {exe} service                 Background watcher for folder sync
   {exe} uninstall               Remove this binary and (optionally) local state

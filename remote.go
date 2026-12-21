@@ -819,6 +819,36 @@ func (r *Remote) DownloadRange(ctx context.Context, info PathInfo, dest string, 
 	return n, err
 }
 
+// DownloadRangeBytes reads a byte range into memory. Mount adapters use this
+// for random-access reads without writing a full local copy.
+func (r *Remote) DownloadRangeBytes(ctx context.Context, info PathInfo, offset, length int64) ([]byte, error) {
+	key, err := parseObjectID(info.ObjectID)
+	if err != nil {
+		return nil, fmt.Errorf("bad object reference for %s: %w", info.Path, err)
+	}
+	obj, err := r.sdk.Object(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("fetch %s (object %s): %w", info.Path, shortHash(info.ObjectID), err)
+	}
+	rng := byteRange{Set: true, Offset: uint64(offset), Length: uint64(length)}
+	if length <= 0 {
+		rng.Length = 0
+	}
+	resolved, _, err := rng.resolve(info.Size)
+	if err != nil {
+		if offset >= info.Size {
+			return nil, nil
+		}
+		return nil, err
+	}
+	rc, err := r.sdk.Download(obj, resolved.downloadOptions()...)
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", info.Path, err)
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
 // downloadRangeHash is DownloadRange that also returns the SHA-256 of the
 // bytes written. A full download of an object with a stored hash is checked
 // before it replaces dest: on a mismatch it returns *ErrIntegrity and dest is

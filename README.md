@@ -134,6 +134,8 @@ build/
 | `index [--rebuild] [--json]` | Show or rebuild the local file index (a cache of your file list) |
 | `config [--json]` | Show or change settings (`--trash-retention <days>`: negative turns the trash off; any other value keeps it on, with no automatic expiry; `--update-check on\|off`, `--host-hints on\|off`, `--billing-url <url>`). `--json` includes `host_hints` (saved) and `host_hints_effective` (after `TESSERA_HOST_HINTS`). `--version-retention` sets how many previous copies folder sync keeps; `--default-jobs` (1 to 64) sets parallel transfers for folder sync |
 | `sync` | Keep registered folders in step with Tessera. Default conflict policy is keep-both; default mode is two-way. See `docs/SYNC_SPEC.md` |
+| `mount [prefix] <mountpoint>` | Mount Tessera files as a local folder or drive. See `docs/MOUNT.md` |
+| `unmount <mountpoint>` | Unmount a Tessera drive |
 | `folder` | Create or open a normal folder that stays in sync |
 | `service` | Install, start, stop, or remove the background sync watcher |
 | `help` | Show help |
