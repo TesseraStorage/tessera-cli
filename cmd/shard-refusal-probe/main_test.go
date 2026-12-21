@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os/user"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -97,6 +98,9 @@ func TestEmptyListsAreArrays(t *testing.T) {
 }
 
 func TestConfigPathWithoutHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("HOME and XDG paths are Unix-specific")
+	}
 	t.Setenv("SIA_BENCHMARK_CONFIG", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("HOME", "")

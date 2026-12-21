@@ -88,9 +88,7 @@ func TestCmdSignupColdStart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config file was not saved: %v", err)
 	}
-	if fi.Mode().Perm() != 0600 {
-		t.Fatalf("config mode = %o, want 0600", fi.Mode().Perm())
-	}
+	assertPrivateMode(t, fi, "config")
 	data, err := os.ReadFile(cp)
 	if err != nil {
 		t.Fatal(err)
@@ -471,9 +469,10 @@ func TestSignupNonTTYWritesSecretsFile(t *testing.T) {
 		t.Fatalf("path %q not under %q or not printed:\n%s", p, home, out)
 	}
 	st, err := os.Stat(p)
-	if err != nil || st.Mode().Perm() != 0o600 {
-		t.Fatalf("secrets file mode: %v %v", st, err)
+	if err != nil {
+		t.Fatalf("secrets file: %v", err)
 	}
+	assertPrivateMode(t, st, "secrets file")
 	data, _ := os.ReadFile(p)
 	if !strings.Contains(string(data), "recovery_phrase=alpha beta gamma") || !strings.Contains(string(data), "api_key=tsk_piped-Secret") {
 		t.Fatalf("secrets file content incomplete")

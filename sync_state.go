@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -404,20 +403,6 @@ func acquireLock(rootID string) (func(), error) {
 	}
 	f.Close()
 	return func() { os.Remove(p) }, nil
-}
-
-// processAlive reports whether a pid is alive. Signal 0 performs error
-// checking without delivering anything; on Windows a live handle is required,
-// so this remains a best-effort probe there.
-func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	return proc.Signal(syscall.Signal(0)) == nil
 }
 
 // addRoot registers a new sync root on disk and returns its config.

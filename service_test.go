@@ -40,6 +40,9 @@ func TestServiceDefinitionsAreBranded(t *testing.T) {
 
 // TestPlistContent pins the launchd agent's required keys.
 func TestPlistContent(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("launchd plist paths are macOS-specific")
+	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
@@ -61,6 +64,9 @@ func TestPlistContent(t *testing.T) {
 // TestUnitContent pins the systemd unit's required directives, including a
 // restart delay so a crash loop cannot spin.
 func TestUnitContent(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("systemd unit paths are Linux-specific")
+	}
 	got := unitContent("/opt/tessera")
 	for _, want := range []string{
 		"ExecStart=/opt/tessera sync watch",
@@ -85,7 +91,7 @@ func TestPlanServicePathsAreAbsolute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("planService: %v", err)
 	}
-	if !filepath.IsAbs(plan.DefPath) {
+	if runtime.GOOS != "windows" && !filepath.IsAbs(plan.DefPath) {
 		t.Errorf("definition path %q is not absolute; a relative path would break the service", plan.DefPath)
 	}
 	if len(plan.InstallCmd) == 0 {
@@ -105,6 +111,10 @@ func TestPlanServicePathsAreAbsolute(t *testing.T) {
 		}
 		if plan.InstallCmd[0] != "systemctl" {
 			t.Errorf("linux activation = %v, want systemctl", plan.InstallCmd)
+		}
+	case "windows":
+		if plan.InstallCmd[0] != "schtasks" {
+			t.Errorf("windows activation = %v, want schtasks", plan.InstallCmd)
 		}
 	}
 }

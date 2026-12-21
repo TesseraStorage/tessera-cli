@@ -197,9 +197,7 @@ func TestConfigBillingRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0600 {
-		t.Fatalf("config mode = %o, want 0600", fi.Mode().Perm())
-	}
+	assertPrivateMode(t, fi, "config")
 
 	got, err := loadConfig()
 	if err != nil {
