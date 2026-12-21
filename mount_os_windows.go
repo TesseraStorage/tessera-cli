@@ -91,6 +91,9 @@ func daemonize(args []string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	if err := waitForDaemonMount(args, cmd.Process.Pid); err != nil {
+		return err
+	}
 	fmt.Printf("Mount started in the background (pid %d).\n", cmd.Process.Pid)
 	return nil
 }

@@ -273,6 +273,13 @@ func runMount(opts mountOpts) error {
 		<-sig
 	}
 
+	if fs.PendingCount() > 0 {
+		fmt.Println("Finishing uploads…")
+	}
+	if err := fs.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "Some files could not be uploaded before unmount: %v\n", err)
+	}
+
 	fmt.Println("Unmounting…")
 	if protocol == "fuse" && fuseSrv != nil {
 		_ = fuseSrv.Close()
@@ -313,14 +320,12 @@ func unmountPath(mountpoint string) error {
 		fmt.Printf("Unmounted %s.\n", mountpoint)
 		return nil
 	}
-	if rec.Protocol == "fuse" || rec.Protocol == "nfs" || rec.Protocol == "webdav" {
-		_ = osUnmount(rec.Protocol, rec.Mountpoint)
-	}
 	if rec.PID > 0 && rec.PID != os.Getpid() && processAlive(rec.PID) {
 		proc, err := os.FindProcess(rec.PID)
 		if err == nil {
 			_ = proc.Signal(syscall.SIGTERM)
-			deadline := time.Now().Add(8 * time.Second)
+			// The mount drains pending uploads on SIGTERM (up to 60s).
+			deadline := time.Now().Add(75 * time.Second)
 			for time.Now().Before(deadline) && processAlive(rec.PID) {
 				time.Sleep(100 * time.Millisecond)
 			}
@@ -328,6 +333,9 @@ func unmountPath(mountpoint string) error {
 				_ = proc.Kill()
 			}
 		}
+	}
+	if rec.Protocol == "fuse" || rec.Protocol == "nfs" || rec.Protocol == "webdav" {
+		_ = osUnmount(rec.Protocol, rec.Mountpoint)
 	}
 	if rec.CacheDir != "" {
 		_ = os.RemoveAll(rec.CacheDir)
@@ -364,4 +372,26 @@ func absOr(p string) string {
 		return p
 	}
 	return abs
+}
+
+func waitForDaemonMount(args []string, pid int) error {
+	mountArgs := args
+	if len(mountArgs) > 0 && mountArgs[0] == "mount" {
+		mountArgs = mountArgs[1:]
+	}
+	opts, err := parseMountArgs(mountArgs)
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		if pid > 0 && !processAlive(pid) {
+			return fmt.Errorf("the background mount exited before it was ready")
+		}
+		if rec, ok, err := findMountRecord(opts.mountpoint); err == nil && ok && rec.PID == pid {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("the background mount did not become ready in time")
 }

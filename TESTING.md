@@ -46,6 +46,10 @@ These cover the parts where a mistake costs data:
 | `TestLowBalanceReadOnlyFallbackAndRecovery` / `TestJunkFilesAreAbsorbed` | A 402 pauses writes only, and Finder/Explorer junk is not uploaded |
 | `TestNFSProtocolAgainstMemStore` / `TestWebDAVProtocolAgainstMemStore` | NFSv3 and WebDAV handlers against an in-memory store |
 | `TestFUSEMountSmoke` | Real FUSE mount on Linux; skipped when `/dev/fuse` is missing |
+| `TestFUSEFlushKeepsHandleWritable` / `TestFUSEMountDupCloseWriteAndOverwrite` | FUSE `Flush` must not close the handle; `dup` + `close` + `write` still works |
+| `TestFUSESetattrTruncateAndAttrs` / `TestTruncateToZeroAndNonZero` | Truncate via Setattr/`os.truncate`, overwrite with `O_TRUNC`, and sane `Nlink`/`Uid`/`Atime` |
+| `TestCloseDrainsBurstWritesAndClearsStaging` / `TestBurstWritesSerializeUploadsAgainstIndexLock` | Rapid writes upload through a serialized queue, and `Close` drains staging |
+| `TestNFSMountOptionsLinuxVsDarwin` | Linux NFS uses `nolock` and `addr=127.0.0.1`; macOS keeps `nolocks` |
 
 ### Billing commands (fake `billingAPI`, no network)
 

@@ -22,6 +22,8 @@ type Options struct {
 	BlockSize         int64
 	PollInterval      time.Duration
 	Debounce          time.Duration
+	UploadTimeout     time.Duration
+	ShutdownTimeout   time.Duration
 	ReadOnly          bool
 	PersistCache      bool
 	Device            string
@@ -75,6 +77,13 @@ type FS struct {
 	closed  bool
 	pollWG  sync.WaitGroup
 	cancel  context.CancelFunc
+
+	flushMu     sync.Mutex
+	flushCh     chan string
+	flushStop   chan struct{}
+	flushWG     sync.WaitGroup
+	flushing    int
+	flushQueued map[string]struct{}
 }
 
 // New builds an FS, loads the remote listing, and starts event polling.
@@ -90,6 +99,12 @@ func New(store Store, opts Options) (*FS, error) {
 	}
 	if opts.Debounce <= 0 {
 		opts.Debounce = DefaultDebounce
+	}
+	if opts.UploadTimeout <= 0 {
+		opts.UploadTimeout = DefaultUploadTimeout
+	}
+	if opts.ShutdownTimeout <= 0 {
+		opts.ShutdownTimeout = DefaultShutdownTimeout
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -111,13 +126,16 @@ func New(store Store, opts Options) (*FS, error) {
 		return nil, err
 	}
 	fs := &FS{
-		store:   store,
-		opts:    opts,
-		cache:   cache,
-		nodes:   make(map[string]*node),
-		dirs:    map[string]struct{}{"": {}},
-		junk:    make(map[string][]byte),
-		pending: make(map[string]*pendingWrite),
+		store:       store,
+		opts:        opts,
+		cache:       cache,
+		nodes:       make(map[string]*node),
+		dirs:        map[string]struct{}{"": {}},
+		junk:        make(map[string][]byte),
+		pending:     make(map[string]*pendingWrite),
+		flushCh:     make(chan string, 1024),
+		flushStop:   make(chan struct{}),
+		flushQueued: make(map[string]struct{}),
 	}
 	if err := fs.reload(context.Background()); err != nil {
 		return nil, err
@@ -126,6 +144,8 @@ func New(store Store, opts Options) (*FS, error) {
 	fs.cancel = cancel
 	fs.pollWG.Add(1)
 	go fs.pollLoop(ctx)
+	fs.flushWG.Add(1)
+	go fs.flushWorker()
 	return fs, nil
 }
 
@@ -701,7 +721,15 @@ func (fs *FS) stagingPath(p string) string {
 	return fs.opts.StagingDir + "/" + hex.EncodeToString(sum[:16])
 }
 
-// Close flushes pending writes, stops polling, and optionally wipes the cache.
+// PendingCount is the number of staged paths waiting to upload.
+func (fs *FS) PendingCount() int {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return len(fs.pending)
+}
+
+// Close cancels debounce timers, drains pending staged writes, stops polling,
+// and optionally wipes the cache.
 func (fs *FS) Close() error {
 	fs.mu.Lock()
 	if fs.closed {
@@ -709,29 +737,166 @@ func (fs *FS) Close() error {
 		return nil
 	}
 	fs.closed = true
-	pending := make([]string, 0, len(fs.pending))
-	for p, pw := range fs.pending {
+	for _, pw := range fs.pending {
 		if pw.timer != nil {
 			pw.timer.Stop()
 		}
-		pending = append(pending, p)
 	}
 	fs.mu.Unlock()
 	if fs.cancel != nil {
 		fs.cancel()
 	}
 	fs.pollWG.Wait()
+
+	deadline := time.Now().Add(fs.opts.ShutdownTimeout)
 	var first error
-	for _, p := range pending {
-		if err := fs.flush(p); err != nil && first == nil {
-			first = err
+	notified := false
+	for {
+		fs.enqueueAllPending()
+		if fs.PendingCount() == 0 && fs.flushIdle() {
+			break
+		}
+		if !notified && fs.PendingCount() > 0 {
+			fs.logf("Finishing uploads…")
+			notified = true
+		}
+		if time.Now().After(deadline) {
+			if first == nil {
+				first = errStringClose("some saved files could not be uploaded before shutdown")
+			}
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	close(fs.flushStop)
+	fs.flushWG.Wait()
+
+	if first == nil {
+		if !fs.opts.PersistCache {
+			_ = fs.cache.Wipe()
+		}
+		_ = os.RemoveAll(fs.opts.StagingDir)
+	}
+	return first
+}
+
+type errStringClose string
+
+func (e errStringClose) Error() string { return string(e) }
+
+func (fs *FS) flushIdle() bool {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return fs.flushing == 0 && len(fs.flushQueued) == 0
+}
+
+func (fs *FS) enqueueAllPending() {
+	fs.mu.Lock()
+	paths := make([]string, 0, len(fs.pending))
+	for p := range fs.pending {
+		paths = append(paths, p)
+	}
+	fs.mu.Unlock()
+	for _, p := range paths {
+		fs.enqueueFlush(p)
+	}
+}
+
+func (fs *FS) flushWorker() {
+	defer fs.flushWG.Done()
+	for {
+		select {
+		case <-fs.flushStop:
+			return
+		case p := <-fs.flushCh:
+			fs.runFlush(p)
 		}
 	}
-	if !fs.opts.PersistCache {
-		_ = fs.cache.Wipe()
+}
+
+func (fs *FS) enqueueFlush(p string) {
+	fs.mu.Lock()
+	if fs.flushQueued == nil {
+		fs.flushQueued = make(map[string]struct{})
 	}
-	_ = os.RemoveAll(fs.opts.StagingDir)
-	return first
+	if _, queued := fs.flushQueued[p]; queued {
+		fs.mu.Unlock()
+		return
+	}
+	fs.flushQueued[p] = struct{}{}
+	fs.mu.Unlock()
+	select {
+	case fs.flushCh <- p:
+	case <-fs.flushStop:
+		fs.mu.Lock()
+		delete(fs.flushQueued, p)
+		fs.mu.Unlock()
+	default:
+		go func() {
+			select {
+			case fs.flushCh <- p:
+			case <-fs.flushStop:
+				fs.mu.Lock()
+				delete(fs.flushQueued, p)
+				fs.mu.Unlock()
+			}
+		}()
+	}
+}
+
+func retryableFlushErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch err {
+	case ErrLowBalance, ErrReadOnly, ErrNotFound, ErrInvalid:
+		return false
+	}
+	return true
+}
+
+func (fs *FS) runFlush(p string) {
+	fs.mu.Lock()
+	fs.flushing++
+	fs.mu.Unlock()
+	defer func() {
+		fs.mu.Lock()
+		fs.flushing--
+		delete(fs.flushQueued, p)
+		stillPending := false
+		if _, ok := fs.pending[p]; ok {
+			stillPending = true
+		}
+		closed := fs.closed
+		fs.mu.Unlock()
+		if stillPending && !closed {
+			time.AfterFunc(200*time.Millisecond, func() { fs.enqueueFlush(p) })
+		}
+	}()
+
+	var err error
+	backoff := 50 * time.Millisecond
+	for attempt := 0; attempt < 8; attempt++ {
+		fs.flushMu.Lock()
+		err = fs.flush(p)
+		fs.flushMu.Unlock()
+		if err == nil {
+			return
+		}
+		if !retryableFlushErr(err) {
+			fs.logf("Could not save %s: %v", p, err)
+			return
+		}
+		fs.logf("Could not save %s: %v; retrying", p, err)
+		time.Sleep(backoff)
+		if backoff < 2*time.Second {
+			backoff *= 2
+		}
+	}
+	if err != nil {
+		fs.logf("Could not save %s: %v", p, err)
+	}
 }
 
 // Cache exposes the read cache for tests.
@@ -774,6 +939,11 @@ func (fs *FS) flush(p string) error {
 
 	data, err := os.ReadFile(staging)
 	if err != nil {
+		fs.mu.Lock()
+		if pw, ok := fs.pending[p]; ok {
+			pw.flushing = false
+		}
+		fs.mu.Unlock()
 		return err
 	}
 	sum := hashBytes(data)
@@ -789,10 +959,13 @@ func (fs *FS) flush(p string) error {
 		return nil
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), fs.opts.UploadTimeout)
+	defer cancel()
+
 	dest := p
 	if baseID != "" {
 		// Re-read remote identity: if it changed while we staged, keep both.
-		if live, err := fs.lookupRemote(fs.remotePath(p)); err == nil {
+		if live, err := fs.lookupRemote(ctx, fs.remotePath(p)); err == nil {
 			if live.ID != baseID && live.SHA256 != sum {
 				dest = fs.uniqueConflict(p)
 				fs.logf("Saved a conflict copy as %s because the stored file changed while it was open.", dest)
@@ -800,8 +973,13 @@ func (fs *FS) flush(p string) error {
 		}
 	}
 
-	obj, err := fs.store.Upload(context.Background(), fs.remotePath(dest), bytes.NewReader(data), int64(len(data)), fs.opts.Now())
+	obj, err := fs.store.Upload(ctx, fs.remotePath(dest), bytes.NewReader(data), int64(len(data)), fs.opts.Now())
 	if err != nil {
+		fs.mu.Lock()
+		if pw, ok := fs.pending[p]; ok {
+			pw.flushing = false
+		}
+		fs.mu.Unlock()
 		return fs.noteWriteErr(err)
 	}
 	fs.mu.Lock()
@@ -811,7 +989,7 @@ func (fs *FS) flush(p string) error {
 		fs.nodes[dest] = &node{path: dest, obj: obj, size: obj.Size, mtime: obj.ModTime}
 		fs.ensureParentsLocked(dest)
 		// Keep the remote original visible at the original path.
-		if live, err := fs.lookupRemoteLocked(fs.remotePath(p)); err == nil {
+		if live, err := fs.lookupRemoteLocked(ctx, fs.remotePath(p)); err == nil {
 			fs.nodes[p] = &node{path: p, obj: live, size: live.Size, mtime: live.ModTime}
 		}
 	}
@@ -824,8 +1002,8 @@ func (fs *FS) flush(p string) error {
 	return nil
 }
 
-func (fs *FS) lookupRemote(remote string) (Object, error) {
-	objs, err := fs.store.List(context.Background())
+func (fs *FS) lookupRemote(ctx context.Context, remote string) (Object, error) {
+	objs, err := fs.store.List(ctx)
 	if err != nil {
 		return Object{}, err
 	}
@@ -837,27 +1015,38 @@ func (fs *FS) lookupRemote(remote string) (Object, error) {
 	return Object{}, ErrNotFound
 }
 
-func (fs *FS) lookupRemoteLocked(remote string) (Object, error) {
+func (fs *FS) lookupRemoteLocked(ctx context.Context, remote string) (Object, error) {
 	// caller holds fs.mu; listing does not need the lock
-	return fs.lookupRemote(remote)
+	return fs.lookupRemote(ctx, remote)
 }
 
 func (fs *FS) scheduleFlush(p, baseID, baseSHA string) {
 	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	closed := fs.closed
 	if pw, ok := fs.pending[p]; ok {
-		if pw.timer != nil {
+		if pw.timer != nil && !closed {
 			pw.timer.Reset(fs.opts.Debounce)
+			fs.mu.Unlock()
+			return
+		}
+		fs.mu.Unlock()
+		if closed {
+			fs.enqueueFlush(p)
 		}
 		return
 	}
 	pw := &pendingWrite{path: p, baseID: baseID, baseSHA: baseSHA}
+	if closed {
+		fs.pending[p] = pw
+		fs.mu.Unlock()
+		fs.enqueueFlush(p)
+		return
+	}
 	pw.timer = time.AfterFunc(fs.opts.Debounce, func() {
-		if err := fs.flush(p); err != nil {
-			fs.logf("Could not save %s: %v", p, err)
-		}
+		fs.enqueueFlush(p)
 	})
 	fs.pending[p] = pw
+	fs.mu.Unlock()
 }
 
 // FlushNow uploads a staged path immediately. Tests use this instead of waiting.
@@ -871,7 +1060,46 @@ func (fs *FS) FlushNow(p string) error {
 		pw.timer.Stop()
 	}
 	fs.mu.Unlock()
+	fs.flushMu.Lock()
+	defer fs.flushMu.Unlock()
 	return fs.flush(p)
+}
+
+// Truncate changes a file's size, staging it if needed.
+func (fs *FS) Truncate(p string, size int64) error {
+	if size < 0 {
+		return ErrInvalid
+	}
+	if err := fs.writable(); err != nil {
+		return err
+	}
+	h, err := fs.Open(p, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := h.Truncate(size); err != nil {
+		_ = h.Close()
+		return err
+	}
+	return h.Close()
+}
+
+// SetMtime updates the local modification time of a path.
+func (fs *FS) SetMtime(p string, mtime time.Time) error {
+	p, err := CleanPath(p)
+	if err != nil || p == "" {
+		return ErrInvalid
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if n, ok := fs.nodes[p]; ok {
+		n.mtime = mtime
+		return nil
+	}
+	if _, ok := fs.dirs[p]; ok {
+		return nil
+	}
+	return ErrNotFound
 }
 
 var _ = path.Clean
