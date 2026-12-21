@@ -380,7 +380,7 @@ func acquireLock(rootID string) (func(), error) {
 		if json.Unmarshal(data, &info) == nil {
 			if info.Host != machineName() || !processAlive(info.PID) {
 				// Another machine's state dir, or a dead process: reclaim.
-				_ = os.Remove(p)
+				_ = removeLockFile(p)
 			} else {
 				return nil, fmt.Errorf("another sync is running for this folder (pid %d since %s); wait for it or remove %s",
 					info.PID, info.Started.Format(time.RFC3339), p)
@@ -398,11 +398,11 @@ func acquireLock(rootID string) (func(), error) {
 	}
 	if _, err := f.Write(payload); err != nil {
 		f.Close()
-		os.Remove(p)
+		_ = removeLockFile(p)
 		return nil, err
 	}
 	f.Close()
-	return func() { os.Remove(p) }, nil
+	return func() { _ = removeLockFile(p) }, nil
 }
 
 // addRoot registers a new sync root on disk and returns its config.

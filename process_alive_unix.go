@@ -19,3 +19,13 @@ func processAlive(pid int) bool {
 	}
 	return proc.Signal(syscall.Signal(0)) == nil
 }
+
+// removeLockFile deletes a lock file. Unix can unlink a file that another
+// process still has open, so one attempt is enough.
+func removeLockFile(path string) error {
+	err := os.Remove(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}

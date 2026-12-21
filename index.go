@@ -85,7 +85,7 @@ func acquireIndexLock() (func(), error) {
 		}
 		if json.Unmarshal(data, &info) == nil {
 			if info.Host != machineName() || !processAlive(info.PID) {
-				_ = os.Remove(p)
+				_ = removeLockFile(p)
 			} else {
 				return nil, fmt.Errorf("another tessera command is updating the local index (pid %d since %s); wait for it or remove %s",
 					info.PID, info.Started.Format(time.RFC3339), p)
@@ -103,11 +103,11 @@ func acquireIndexLock() (func(), error) {
 	}
 	if _, err := f.Write(payload); err != nil {
 		f.Close()
-		os.Remove(p)
+		_ = removeLockFile(p)
 		return nil, err
 	}
 	f.Close()
-	return func() { os.Remove(p) }, nil
+	return func() { _ = removeLockFile(p) }, nil
 }
 
 // updateIndex runs a mutation against a freshly loaded index under the

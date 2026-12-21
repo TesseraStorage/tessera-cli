@@ -2,7 +2,12 @@
 
 package main
 
-import "golang.org/x/sys/windows"
+import (
+	"os"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
 
 const stillActive = 259
 
@@ -22,4 +27,19 @@ func processAlive(pid int) bool {
 		return false
 	}
 	return code == stillActive
+}
+
+// removeLockFile deletes a lock file. Windows refuses to delete a file while
+// another handle is open, so a concurrent reader can make the first attempt
+// fail. Retry briefly so the lock cannot stick after the holder releases it.
+func removeLockFile(path string) error {
+	var err error
+	for i := 0; i < 50; i++ {
+		err = os.Remove(path)
+		if err == nil || os.IsNotExist(err) {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return err
 }
