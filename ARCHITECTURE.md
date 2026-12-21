@@ -157,8 +157,9 @@ Details that make this work:
 
 - **No server-side folders.** A remote prefix is a string in metadata; there is
   no directory object. Empty directories are therefore not synced.
-- **No virtual filesystem.** Files are really downloaded (Dropbox's "available
-  offline" model). See the roadmap for the Files-On-Demand path.
+- **Folder sync downloads whole files.** `tessera mount` is the on-demand
+  virtual filesystem: files are read in ranges through a local cache and
+  written back when an application closes them. See `docs/MOUNT.md`.
 - **No crdt/vector clocks.** Conflict detection is hash plus mtime. That is
   sufficient for "same file edited on two machines" and avoids a coordination
   service; it is not sufficient for concurrent edits *within* one file.
@@ -299,11 +300,10 @@ Ordered by value ÷ effort, with the reasoning for each.
 
 **Next**
 
-- **Files On-Demand.** The one thing that still separates this from iCloud
-  Drive: a placeholder that materialises on open. macOS FSKit / Windows Cloud
-  Files API are the right primitives (OS-native, no kernel extension); FUSE is
-  the fallback. Design cost is high and it must stay opt-in, because it gives up
-  the static-binary promise on those platforms.
+- **Files On-Demand polish.** `tessera mount` already serves files on open
+  through FUSE, NFS, or WebDAV without a kernel extension. Later work can add
+  OS placeholder APIs (macOS FSKit / Windows Cloud Files) if they can stay
+  optional and keep the static-binary promise.
 - **Native change notification.** Replacing the polling watcher with
   FSEvents / inotify / ReadDirectoryChangesW makes `sync watch` sub-second.
   The re-scan path already handles correctness, so this is purely latency.

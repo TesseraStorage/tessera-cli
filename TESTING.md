@@ -40,6 +40,12 @@ These cover the parts where a mistake costs data:
 | `TestCredentialLabel` / `TestSession401ClearsAndFallsBackToAgentKey` | Credential precedence: a stored session wins, and a rejected session falls back to the agent key |
 | `TestHTTPBillingErrorShapes` / `TestParseBillingError` | Both moneyd error shapes parse and preserve `Extra` fields |
 | `TestUsageStorageOutputUnchanged` / `TestUsageCostHuman` | The storage report is unchanged without billing config; `--cost` nets the allowance |
+| `TestDirectoryOpsAndReservedHidden` / `TestRangedReadsAndCacheEviction` | Mount VFS listing, reserved namespaces, ranged reads, and cache eviction |
+| `TestStagedWritesAndRapidSaveCoalescing` / `TestRenameWithoutReupload` | Mount writes coalesce, and rename re-pins metadata without a new upload |
+| `TestDeleteMovesToTrash` / `TestConflictCopyWhenRemoteChanged` | Mount delete uses `.tessera-trash`, and a remote change saves a conflict copy |
+| `TestLowBalanceReadOnlyFallbackAndRecovery` / `TestJunkFilesAreAbsorbed` | A 402 pauses writes only, and Finder/Explorer junk is not uploaded |
+| `TestNFSProtocolAgainstMemStore` / `TestWebDAVProtocolAgainstMemStore` | NFSv3 and WebDAV handlers against an in-memory store |
+| `TestFUSEMountSmoke` | Real FUSE mount on Linux; skipped when `/dev/fuse` is missing |
 
 ### Billing commands (fake `billingAPI`, no network)
 
