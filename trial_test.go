@@ -249,3 +249,81 @@ func TestPublicReadinessJSON(t *testing.T) {
 		t.Errorf("clean message changed: %v", g)
 	}
 }
+
+func TestStarterCreditStatusAbsent(t *testing.T) {
+	for _, acct := range []map[string]any{
+		nil,
+		{},
+		{"balance_usd": "5.00"},
+		{"starter_credit_usd": nil, "starter_credit_expires_at": nil},
+		{"starter_credit_usd": "5.00"},
+	} {
+		if usd, exp, ok := starterCreditStatus(acct); ok || usd != "" || exp != "" {
+			t.Errorf("starterCreditStatus(%v) = %q, %q, %v; want absent", acct, usd, exp, ok)
+		}
+		out := map[string]any{"ready": true}
+		addStarterCreditJSON(out, acct)
+		if len(out) != 1 {
+			t.Errorf("addStarterCreditJSON(%v) added keys: %v", acct, out)
+		}
+		if line := starterCreditLine(acct); line != "" {
+			t.Errorf("starterCreditLine(%v) = %q; want empty", acct, line)
+		}
+	}
+}
+
+func TestStarterCreditActive(t *testing.T) {
+	expires := "2027-01-20T01:50:21+00:00"
+	acct := map[string]any{
+		"balance_usd":               "5.00",
+		"starter_credit_usd":        "5.00",
+		"starter_credit_expires_at": expires,
+	}
+	usd, exp, ok := starterCreditStatus(acct)
+	if !ok || usd != "5.00" || exp != expires {
+		t.Fatalf("starterCreditStatus = %q, %q, %v", usd, exp, ok)
+	}
+	out := map[string]any{"balance_usd": "5.00"}
+	addStarterCreditJSON(out, acct)
+	if out["starter_credit_usd"] != "5.00" || out["starter_credit_expires_at"] != expires {
+		t.Errorf("json fields = %v", out)
+	}
+	if out["balance_usd"] != "5.00" {
+		t.Errorf("existing key changed: %v", out)
+	}
+	line := starterCreditLine(acct)
+	parsed, err := time.Parse(time.RFC3339, expires)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Starter credit: $5.00 (one-time; expires " + localStamp(parsed, false) + ")"
+	if line != want {
+		t.Errorf("line = %q, want %q", line, want)
+	}
+	if strings.Contains(strings.ToLower(line), "trial") {
+		t.Errorf("user-facing line says trial: %q", line)
+	}
+	// A JSON number from the server renders as two decimals like the table.
+	num := map[string]any{"starter_credit_usd": 5.0, "starter_credit_expires_at": expires}
+	if u, _, ok := starterCreditStatus(num); !ok || u != "5.00" {
+		t.Errorf("numeric starter_credit_usd = %q, %v", u, ok)
+	}
+}
+
+func TestStarterCreditSpentOrExpired(t *testing.T) {
+	acct := map[string]any{
+		"starter_credit_usd":        "0.00",
+		"starter_credit_expires_at": "2026-12-01T00:00:00+00:00",
+	}
+	if usd, _, ok := starterCreditStatus(acct); !ok || usd != "0.00" {
+		t.Fatalf("starterCreditStatus = %q, %v", usd, ok)
+	}
+	out := map[string]any{}
+	addStarterCreditJSON(out, acct)
+	if out["starter_credit_usd"] != "0.00" || out["starter_credit_expires_at"] != "2026-12-01T00:00:00+00:00" {
+		t.Errorf("json fields = %v", out)
+	}
+	if line := starterCreditLine(acct); line != "" {
+		t.Errorf("spent credit line = %q; want empty", line)
+	}
+}
