@@ -219,6 +219,9 @@ func printAccountTable(acct map[string]any, credential string) {
 	field("Billing ID", accountString(acct, "billing_id"))
 	field("Status", accountString(acct, "status"))
 	field("Balance", balance)
+	if line := starterCreditLine(acct); line != "" {
+		fmt.Printf("  %s\n", line)
+	}
 	field("Downloads", egressDisplay(acct))
 	days := daysLeftField(acct)
 	field("Days left", days)

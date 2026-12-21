@@ -284,8 +284,9 @@ continue* with the payment options.
 technical validation still allows and whether uploads are allowed now.
 `--json` has the same facts in a `trial` object (`state`, `balance_usd`,
 `can_upload`, `top_up_required`; the JSON key names are unchanged). When the
-account holds a starter credit, `status` prints a `Starter credit: $5.00
-(one-time; expires …)` line, and `status --json` adds `starter_credit_usd` and
+account holds a starter credit, `status`, `account` and `usage` print a
+`Starter credit: $5.00 (one-time; expires …)` line while the credit is active;
+`status --json` and `usage --json` add `starter_credit_usd` and
 `starter_credit_expires_at` (the same fields `GET /api/v1/account` returns and
 `account --json` already shows). An account
 in technical validation shows the network flag `host funding ready: false`
