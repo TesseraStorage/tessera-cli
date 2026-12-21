@@ -132,7 +132,10 @@ build/
 | `audit [path] [--verify] [--limit <n>]` | Check the redundancy each object was stored with; `--verify` also downloads each object (without saving it) and compares its SHA-256 with the hash stored at upload |
 | `usage [--by-folder] [--cost] [--json]` | Storage usage; with billing credentials a billing section (logical, stored and network size, downloads, balance, days left). Trashed files are counted under `(trash)` |
 | `index [--rebuild] [--json]` | Show or rebuild the local file index (a cache of your file list) |
-| `config [--json]` | Show or change settings (`--trash-retention <days>`: negative turns the trash off; any other value keeps it on, with no automatic expiry; `--update-check on\|off`, `--host-hints on\|off`, `--billing-url <url>`). `--json` includes `host_hints` (saved) and `host_hints_effective` (after `TESSERA_HOST_HINTS`). `--version-retention` and `--default-jobs` (1 to 64) are accepted but only affect folder sync, which is not available yet |
+| `config [--json]` | Show or change settings (`--trash-retention <days>`: negative turns the trash off; any other value keeps it on, with no automatic expiry; `--update-check on\|off`, `--host-hints on\|off`, `--billing-url <url>`). `--json` includes `host_hints` (saved) and `host_hints_effective` (after `TESSERA_HOST_HINTS`). `--version-retention` sets how many previous copies folder sync keeps; `--default-jobs` (1 to 64) sets parallel transfers for folder sync |
+| `sync` | Keep registered folders in step with Tessera. Default conflict policy is keep-both; default mode is two-way. See `docs/SYNC_SPEC.md` |
+| `folder` | Create or open a normal folder that stays in sync |
+| `service` | Install, start, stop, or remove the background sync watcher |
 | `help` | Show help |
 
 Add `--json` to `list`, `status`, `find`, `usage`, `config`, `index`,
@@ -459,9 +462,9 @@ Set `TESSERA_HOME` to use a different directory (useful for several accounts).
   "app_key": "...",
   "phrase_encrypted": "...",       // optional — AES-GCM with Argon2id key
   "phrase_salt": "...",
-  "version_retention": 0,          // folder sync only (not available yet)
+  "version_retention": 0,          // folder sync: previous copies to keep (0 = default 1)
   "trash_retention_days": 0,       // negative = trash off; otherwise on, no automatic expiry
-  "default_jobs": 0,               // folder sync only (not available yet), 1 to 64
+  "default_jobs": 0,               // folder sync: parallel transfers, 1 to 64
   "host_hints_disabled": false     // true = tessera config --host-hints off
 }
 ```

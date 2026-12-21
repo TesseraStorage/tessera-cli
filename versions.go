@@ -93,14 +93,58 @@ func (e *SyncEngine) keepVersionRef(ctx context.Context, rel string, st *EntrySt
 		Size:     from.Size,
 	})
 	sort.Slice(cur.Versions, func(i, j int) bool { return cur.Versions[i].At.Before(cur.Versions[j].At) })
+	return nil
+}
 
-	// Prune the oldest beyond the limit.
-	for len(cur.Versions) > retain {
-		old := cur.Versions[0]
-		cur.Versions = cur.Versions[1:]
+// prunePathVersions keeps at most `retain` previous copies of rel, counting
+// both the .tessera-versions/ layout and older objects that still share the
+// same path (the layout `tessera upload` uses). The current object is never
+// pruned.
+func (e *SyncEngine) prunePathVersions(ctx context.Context, rel, currentID string, retain int) error {
+	if e.rt == nil || retain < 0 {
+		return nil
+	}
+	cur := e.state.entry(rel)
+	live, err := e.rt.LiveObjects(ctx)
+	if err != nil {
+		// Fall back to the local ledger when the object list is unavailable.
+		for len(cur.Versions) > retain {
+			old := cur.Versions[0]
+			cur.Versions = cur.Versions[1:]
+			if err := e.rt.DeleteObject(ctx, old.ObjectID); err != nil {
+				e.verbose("  could not prune version %s: %v", old.Path, err)
+			}
+		}
+		return nil
+	}
+	currentPath := e.remotePath(rel)
+	ns := versionNamespace(e.cfg.RemotePrefix, rel)
+	var previous []PathInfo
+	for _, info := range live {
+		if info.ObjectID == "" || info.ObjectID == currentID {
+			continue
+		}
+		if info.Path == currentPath || strings.HasPrefix(info.Path, ns+"/") {
+			previous = append(previous, info)
+		}
+	}
+	sort.Slice(previous, func(i, j int) bool { return previous[i].Updated.Before(previous[j].Updated) })
+	for len(previous) > retain {
+		old := previous[0]
+		previous = previous[1:]
 		if err := e.rt.DeleteObject(ctx, old.ObjectID); err != nil {
 			e.verbose("  could not prune version %s: %v", old.Path, err)
 		}
+	}
+	cur.Versions = cur.Versions[:0]
+	for _, info := range previous {
+		cur.Versions = append(cur.Versions, VersionRef{
+			ObjectID: info.ObjectID,
+			Path:     info.Path,
+			At:       info.Updated,
+			SHA256:   info.SHA256,
+			Size:     info.Size,
+		})
 	}
 	return nil
 }

@@ -28,6 +28,9 @@ var defaultIgnores = []string{
 	"Thumbs.db", "desktop.ini", "$RECYCLE.BIN/", "System Volume Information/",
 	".tessera-tmp-*", "*.tessera-part", "*.swp", "*.swx", "*~",
 	".git/", ".svn/", ".hg/",
+	"node_modules/", ".tesseraignore",
+	".tessera-trash/", ".tessera-versions/", ".tessera-thumbs/",
+	".tessera-folders/", ".tessera-trash-local/",
 }
 
 // newIgnore builds a matcher from built-ins plus the root's .tesseraignore and

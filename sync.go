@@ -17,13 +17,31 @@ import (
 // Conflict policies.
 const (
 	// conflictNewest keeps the file with the later mtime and discards the
-	// other. It is the default because it is the least surprising for a
-	// personal folder: you edited it last, so that is the copy you get.
+	// other. It is never the default: a silent overwrite can hide an edit.
 	conflictNewest = "newest"
-	// conflictKeepBoth preserves both sides, renaming the loser with the
-	// machine name and timestamp so nothing is ever lost.
+	// conflictKeepBoth preserves both sides, renaming one copy with the
+	// machine name and date so nothing is ever lost. This is the default.
 	conflictKeepBoth = "keep-both"
+	// conflictLocal keeps the local copy and discards the remote edit.
+	conflictLocal = "local"
+	// conflictRemote keeps the remote copy and discards the local edit.
+	conflictRemote = "remote"
 )
+
+// Sync modes.
+const (
+	modeTwoWay = "two-way"
+	modeBackup = "backup"
+	modePull   = "pull"
+)
+
+// defaultConflictPolicy is used when a folder has no stored policy and the
+// caller did not pass --policy.
+const defaultConflictPolicy = conflictKeepBoth
+
+// syncNow is the clock used for conflict names and trash stamps. Tests
+// replace it so fixture dates stay deterministic.
+var syncNow = time.Now
 
 // OpKind is a single unit of sync work.
 type OpKind string
@@ -35,6 +53,8 @@ const (
 	OpDeleteRemote   OpKind = "delete-remote"
 	OpConflictLocal  OpKind = "conflict-local"  // remote copy saved under a new name
 	OpConflictRemote OpKind = "conflict-remote" // local copy saved remotely under a new name
+	OpTrashRemote    OpKind = "trash-remote"    // local delete: move remote object to trash
+	OpTrashLocal     OpKind = "trash-local"     // remote delete: move local file to OS trash
 	// OpAdopt records a path whose local bytes already match the network copy.
 	// It transfers nothing; it exists so planning stays free of side effects.
 	OpAdopt OpKind = "adopt"
@@ -66,6 +86,10 @@ func (o Op) String() string {
 		return fmt.Sprintf("✗ delete local  %s", o.Path)
 	case OpDeleteRemote:
 		return fmt.Sprintf("✗ delete remote %s", o.Path)
+	case OpTrashLocal:
+		return fmt.Sprintf("✗ trash local   %s", o.Path)
+	case OpTrashRemote:
+		return fmt.Sprintf("✗ trash remote  %s", o.Path)
 	case OpConflictLocal:
 		return fmt.Sprintf("⚑ conflict      %s (kept as %s)", o.Path, o.Extra)
 	case OpConflictRemote:
@@ -91,20 +115,25 @@ type localFile struct {
 
 // Result summarises a sync run.
 type Result struct {
-	RootID     string   `json:"root_id"`
-	LocalPath  string   `json:"local_path"`
-	Remote     string   `json:"remote_prefix"`
-	Scanned    int      `json:"scanned"`
-	Adopted    int      `json:"adopted"`
-	Uploaded   int      `json:"uploaded"`
-	Downloaded int      `json:"downloaded"`
-	Deleted    int      `json:"deleted"`
-	Moved      int      `json:"moved,omitempty"`
-	Conflicts  int      `json:"conflicts"`
-	Skipped    int      `json:"skipped"`
-	BytesUp    int64    `json:"bytes_uploaded"`
-	BytesDown  int64    `json:"bytes_downloaded"`
-	Errors     []string `json:"errors,omitempty"`
+	RootID     string `json:"root_id"`
+	LocalPath  string `json:"local_path"`
+	Remote     string `json:"remote_prefix"`
+	Scanned    int    `json:"scanned"`
+	Adopted    int    `json:"adopted"`
+	Uploaded   int    `json:"uploaded"`
+	Downloaded int    `json:"downloaded"`
+	Deleted    int    `json:"deleted"`
+	Moved      int    `json:"moved,omitempty"`
+	Conflicts  int    `json:"conflicts"`
+	Skipped    int    `json:"skipped"`
+	Trashed    int    `json:"trashed,omitempty"`
+	// UploadsPaused is true when this run stopped uploading because the
+	// account balance is too low. Downloads still ran.
+	UploadsPaused bool     `json:"uploads_paused,omitempty"`
+	PauseReason   string   `json:"pause_reason,omitempty"`
+	BytesUp       int64    `json:"bytes_uploaded"`
+	BytesDown     int64    `json:"bytes_downloaded"`
+	Errors        []string `json:"errors,omitempty"`
 	// ShardFailures lists hosts dropped during uploads in this run.
 	// Empty runs omit the key.
 	ShardFailures []shardFailure `json:"shard_failures,omitempty"`
@@ -121,21 +150,31 @@ type SyncOptions struct {
 	MaxRate      int64 // bytes/sec, 0 = unlimited
 	Adopt        string
 	ConflictMode string
+	Mode         string
+	DeleteRemote bool
 	OnEvent      func(string)
+	// BalanceCheck, when set, is consulted before uploads. Tests inject it.
+	BalanceCheck func() error
 }
 
 // SyncEngine reconciles one sync root.
 type SyncEngine struct {
 	cfg   *SyncConfig
 	state *SyncState
-	rt    *Remote
+	rt    syncStore
 	ig    *Ignore
 	opts  SyncOptions
 
 	local  map[string]localFile
 	remote map[string]*RemoteEntry
+	// localByKey maps a pathKey to the on-disk relative path, so NFC/NFD
+	// and case-only differences resolve to the same file.
+	localByKey map[string]string
 
 	machine string
+
+	uploadsPaused bool
+	pauseReason   string
 }
 
 // loadEngine prepares an engine for one registered root.
@@ -152,10 +191,22 @@ func loadEngine(cfg *SyncConfig, rt *Remote, opts SyncOptions) (*SyncEngine, err
 		opts.ConflictMode = cfg.ConflictPolicy
 	}
 	if opts.ConflictMode == "" {
-		opts.ConflictMode = conflictNewest
+		opts.ConflictMode = defaultConflictPolicy
 	}
-	if opts.ConflictMode != conflictNewest && opts.ConflictMode != conflictKeepBoth {
-		return nil, fmt.Errorf("unknown conflict policy %q (use %q or %q)", opts.ConflictMode, conflictNewest, conflictKeepBoth)
+	if !validConflictPolicy(opts.ConflictMode) {
+		return nil, fmt.Errorf("unknown conflict policy %q (use newest, local, remote, or keep-both)", opts.ConflictMode)
+	}
+	if opts.Mode == "" {
+		opts.Mode = cfg.Mode
+	}
+	if opts.Mode == "" {
+		opts.Mode = modeTwoWay
+	}
+	if !validSyncMode(opts.Mode) {
+		return nil, fmt.Errorf("unknown sync mode %q (use two-way, backup, or pull)", opts.Mode)
+	}
+	if !opts.DeleteRemote {
+		opts.DeleteRemote = cfg.DeleteRemote
 	}
 	// A brand new root adopts whatever the local folder already contains when
 	// the user records an explicit choice.
@@ -171,6 +222,22 @@ func loadEngine(cfg *SyncConfig, rt *Remote, opts SyncOptions) (*SyncEngine, err
 		opts:    opts,
 		machine: machineName(),
 	}, nil
+}
+
+func validConflictPolicy(p string) bool {
+	switch p {
+	case conflictNewest, conflictKeepBoth, conflictLocal, conflictRemote:
+		return true
+	}
+	return false
+}
+
+func validSyncMode(m string) bool {
+	switch m {
+	case modeTwoWay, modeBackup, modePull:
+		return true
+	}
+	return false
 }
 
 // log reports progress. When no sink is supplied the message goes to stdout, so
@@ -234,7 +301,7 @@ func (e *SyncEngine) RefreshRemote(ctx context.Context) error {
 	var lastKey string
 	var lastAt time.Time
 	for {
-		evs, err := e.rt.sdk.ObjectEvents(ctx, cursor, 100)
+		evs, err := e.rt.ObjectEvents(ctx, cursor, 100)
 		if err != nil {
 			return fmt.Errorf("refresh remote: %w", err)
 		}
@@ -243,7 +310,7 @@ func (e *SyncEngine) RefreshRemote(ctx context.Context) error {
 		}
 		for _, ev := range evs {
 			applied++
-			lastKey = ev.Key.String()
+			lastKey = ev.Key
 			lastAt = ev.UpdatedAt
 			// Paths are only readable from live objects; a deletion carries no
 			// metadata, so it is resolved through the object id we cached.
@@ -258,10 +325,10 @@ func (e *SyncEngine) RefreshRemote(ctx context.Context) error {
 				}
 				continue
 			}
-			info, ok := pathFromEvent(ev)
-			if !ok {
+			if !ev.HasInfo {
 				continue
 			}
+			info := ev.Info
 			// Objects outside this root's remote prefix are not ours to sync.
 			rel, ours := e.localPathForRemote(info.Path)
 			// A move (same object id, new path) must leave a tombstone at the
@@ -278,7 +345,10 @@ func (e *SyncEngine) RefreshRemote(ctx context.Context) error {
 			e.state.applyRemoteEvent(rel, info)
 		}
 		last := evs[len(evs)-1]
-		next := slabs.Cursor{Key: last.Key, After: last.UpdatedAt}
+		next := slabs.Cursor{After: last.UpdatedAt}
+		if last.Key != "" {
+			_ = next.Key.UnmarshalText([]byte(last.Key))
+		}
 		if sameCursor(cursor, next) {
 			break
 		}
@@ -304,6 +374,7 @@ func (c Cursor) applyTo(out *slabs.Cursor) {
 // state whenever size and mtime are unchanged.
 func (e *SyncEngine) ScanLocal() error {
 	e.local = make(map[string]localFile)
+	e.localByKey = make(map[string]string)
 	root := e.cfg.LocalPath
 
 	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
@@ -318,10 +389,10 @@ func (e *SyncEngine) ScanLocal() error {
 		if rerr != nil {
 			return nil
 		}
-		rel = filepath.ToSlash(rel)
+		rel = slashRel(filepath.ToSlash(rel))
 
 		if info.IsDir() {
-			if e.ig.Match(rel, true) {
+			if isReservedSyncPath(rel) || e.ig.Match(rel, true) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -333,11 +404,15 @@ func (e *SyncEngine) ScanLocal() error {
 			}
 			return nil
 		}
-		if e.ig.Match(rel, false) {
+		if isReservedSyncPath(rel) || e.ig.Match(rel, false) {
 			e.verbose("ignored %s", rel)
 			return nil
 		}
 		if strings.HasPrefix(filepath.Base(rel), ".tessera-tmp-") {
+			return nil
+		}
+		if reason := unsafePathReason(rel); reason != "" {
+			e.verbose("skip %s: %s", rel, reason)
 			return nil
 		}
 
@@ -348,7 +423,7 @@ func (e *SyncEngine) ScanLocal() error {
 			ModTime: info.ModTime(),
 			Mode:    info.Mode(),
 		}
-		if st, ok := e.state.Entries[rel]; ok && st.Size == lf.Size && sameMTime(st.ModTime, lf.ModTime) && st.BaseSHA256 != "" {
+		if st, ok := e.entryFor(rel); ok && st.Size == lf.Size && sameMTime(st.ModTime, lf.ModTime) && st.BaseSHA256 != "" {
 			lf.Hash = st.BaseSHA256
 		} else {
 			// Empty-file client sentinel (2026-11-17): see hashForUpload in
@@ -361,13 +436,69 @@ func (e *SyncEngine) ScanLocal() error {
 			}
 			lf.Hash = h
 		}
+		// Settling check: a file still being written changes size or mtime
+		// between the first stat and the hash. Skip it this tick.
+		after, serr := os.Stat(p)
+		if serr != nil {
+			return nil
+		}
+		if after.Size() != lf.Size || !sameMTime(after.ModTime(), lf.ModTime) {
+			e.verbose("skip %s: still being written", rel)
+			return nil
+		}
+		key := pathKey(rel)
+		if prev, exists := e.localByKey[key]; exists && prev != rel {
+			e.verbose("skip %s: same file as %s on this filesystem", rel, prev)
+			return nil
+		}
 		e.local[rel] = lf
+		e.localByKey[key] = rel
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 	return nil
+}
+
+// entryFor looks up ledger state by exact path, then by NFC/case-folded key.
+func (e *SyncEngine) entryFor(rel string) (*EntryState, bool) {
+	if st, ok := e.state.Entries[rel]; ok {
+		return st, true
+	}
+	want := pathKey(rel)
+	for p, st := range e.state.Entries {
+		if pathKey(p) == want {
+			return st, true
+		}
+	}
+	return nil, false
+}
+
+func (e *SyncEngine) remoteFor(rel string) *RemoteEntry {
+	if re, ok := e.state.Remote[rel]; ok {
+		return re
+	}
+	want := pathKey(rel)
+	for p, re := range e.state.Remote {
+		if pathKey(p) == want {
+			return re
+		}
+	}
+	return nil
+}
+
+func (e *SyncEngine) localFileFor(rel string) (localFile, bool) {
+	if lf, ok := e.local[rel]; ok {
+		return lf, true
+	}
+	if e.localByKey != nil {
+		if mapped, ok := e.localByKey[pathKey(rel)]; ok {
+			lf, ok := e.local[mapped]
+			return lf, ok
+		}
+	}
+	return localFile{}, false
 }
 
 // markMissingLocal flags tracked paths whose file is no longer on disk.
@@ -383,7 +514,7 @@ func (e *SyncEngine) markMissingLocal() int {
 		if st.BaseSHA256 == "" || st.DeletedLocal {
 			continue
 		}
-		if _, present := e.local[p]; present {
+		if _, present := e.localFileFor(p); present {
 			continue
 		}
 		if _, shared := e.state.Remote[p]; !shared {
@@ -405,7 +536,7 @@ func sameMTime(a, b time.Time) bool {
 // changedLocal reports whether the on-disk file differs from what we last
 // synced for this path.
 func (e *SyncEngine) changedLocal(p string, lf localFile) bool {
-	st, ok := e.state.Entries[p]
+	st, ok := e.entryFor(p)
 	if !ok {
 		return true
 	}
@@ -421,11 +552,11 @@ func (e *SyncEngine) changedLocal(p string, lf localFile) bool {
 
 // changedRemote reports whether the remote entry is newer than our base.
 func (e *SyncEngine) changedRemote(p string) bool {
-	re := e.state.Remote[p]
+	re := e.remoteFor(p)
 	if re == nil {
 		return false
 	}
-	st, ok := e.state.Entries[p]
+	st, ok := e.entryFor(p)
 	if !ok {
 		return !re.Deleted
 	}
@@ -510,17 +641,27 @@ func (e *SyncEngine) plan() []Op {
 	var ops []Op
 
 	paths := make(map[string]struct{}, len(e.local)+len(e.state.Entries)+len(e.state.Remote))
+	addPath := func(p string) {
+		if p == "" {
+			return
+		}
+		if mapped, ok := e.localByKey[pathKey(p)]; ok {
+			paths[mapped] = struct{}{}
+			return
+		}
+		paths[nfcPath(p)] = struct{}{}
+	}
 	for p := range e.local {
-		paths[p] = struct{}{}
+		addPath(p)
 	}
 	for p, st := range e.state.Entries {
 		if st.DeletedLocal || st.BaseSHA256 != "" {
-			paths[p] = struct{}{}
+			addPath(p)
 		}
 	}
 	for p, re := range e.state.Remote {
 		if !re.Deleted {
-			paths[p] = struct{}{}
+			addPath(p)
 		}
 	}
 
@@ -531,22 +672,32 @@ func (e *SyncEngine) plan() []Op {
 	sort.Strings(ordered)
 
 	for _, p := range ordered {
-		// Retained versions are internal bookkeeping, never synced as files.
-		if isVersionPath(e.cfg.RemotePrefix, p) || strings.Contains(p, VersionsPrefix+"/") {
+		// Internal namespaces are never synced as user files.
+		if isReservedSyncPath(p) || isVersionPath(e.cfg.RemotePrefix, p) || strings.Contains(p, VersionsPrefix+"/") {
+			continue
+		}
+		if reason := unsafePathReason(p); reason != "" {
+			e.verbose("skip %s: %s", p, reason)
 			continue
 		}
 		// A conflict copy created by another machine is recorded here too, so
 		// every peer reports the same conflict — including the one that only
 		// downloaded the copy and had nothing else to do.
 		e.recordConflictIfCopy(p)
-		lf, hasLocal := e.local[p]
+		lf, hasLocal := e.localFileFor(p)
 		// Ignore rules protect the local folder from remote junk as well, so a
 		// peer's .DS_Store is never materialised here.
 		if !hasLocal && e.ig.Match(p, false) {
 			continue
 		}
 		st := e.state.Entries[p]
+		if st == nil {
+			st, _ = e.entryFor(p)
+		}
 		re := e.state.Remote[p]
+		if re == nil {
+			re = e.remoteFor(p)
+		}
 		remoteLive := re != nil && !re.Deleted
 
 		localExists := hasLocal
@@ -695,30 +846,73 @@ func (e *SyncEngine) plan() []Op {
 				continue
 			}
 			newerLocal := e.newerLocal(lf, re)
-			if e.opts.ConflictMode == conflictKeepBoth {
-				conflictPath := e.uniqueConflictPath(p, conflictName(p, re.Machine, re.ModTime))
-				e.state.noteConflict(p, conflictPath)
+			switch e.opts.ConflictMode {
+			case conflictLocal:
+				ops = append(ops, Op{Kind: OpUpload, Path: p, Size: lf.Size, Reason: "both changed; keeping the local copy"})
+			case conflictRemote:
+				ops = append(ops, Op{Kind: OpDownload, Path: p, Size: remoteSize(re), Reason: "both changed; keeping the remote copy"})
+			case conflictNewest:
 				if newerLocal {
-					ops = append(ops, Op{
-						Kind: OpConflictRemote, Path: p, Extra: conflictPath,
-						Reason: "both sides changed; keeping both",
-					})
-					ops = append(ops, Op{Kind: OpUpload, Path: p, Size: lf.Size, Reason: "local edit is newer"})
+					ops = append(ops, Op{Kind: OpUpload, Path: p, Size: lf.Size, Reason: "both changed; local is newer"})
 				} else {
-					ops = append(ops, Op{
-						Kind: OpConflictLocal, Path: p, Extra: conflictPath,
-						Reason: "both sides changed; keeping both",
-					})
+					ops = append(ops, Op{Kind: OpDownload, Path: p, Size: remoteSize(re), Reason: "both changed; remote is newer"})
 				}
-			} else if newerLocal {
-				ops = append(ops, Op{Kind: OpUpload, Path: p, Size: lf.Size, Reason: "both changed; local is newer"})
-			} else {
-				ops = append(ops, Op{Kind: OpDownload, Path: p, Size: remoteSize(re), Reason: "both changed; remote is newer"})
+			default: // keep-both
+				device := e.machine
+				if device == "" {
+					device = re.Machine
+				}
+				conflictPath := e.uniqueConflictPath(p, conflictName(p, device, syncNow()))
+				e.state.noteConflict(p, conflictPath)
+				// Keep the local edit in place and save the remote copy under
+				// the conflict name, then upload the local edit. The local
+				// file is never overwritten.
+				ops = append(ops, Op{
+					Kind: OpConflictLocal, Path: p, Extra: conflictPath,
+					Reason: "both sides changed; keeping both",
+				})
+				ops = append(ops, Op{Kind: OpUpload, Path: p, Size: lf.Size, Reason: "local edit kept; remote copy saved as " + conflictPath})
 			}
 			continue
 		}
 	}
-	return e.refineMoveOps(ops)
+	ops = e.refineMoveOps(ops)
+	return e.filterOpsForMode(ops)
+}
+
+// filterOpsForMode drops operations that the selected sync mode does not allow.
+func (e *SyncEngine) filterOpsForMode(ops []Op) []Op {
+	mode := e.opts.Mode
+	if mode == "" {
+		mode = modeTwoWay
+	}
+	if mode == modeTwoWay {
+		return ops
+	}
+	var out []Op
+	for _, op := range ops {
+		switch mode {
+		case modeBackup:
+			switch op.Kind {
+			case OpDownload, OpConflictLocal, OpMove:
+				continue
+			case OpDeleteLocal, OpTrashLocal:
+				// A remote delete must not remove the local backup copy.
+				continue
+			case OpDeleteRemote, OpTrashRemote:
+				if !e.opts.DeleteRemote {
+					continue
+				}
+			}
+		case modePull:
+			switch op.Kind {
+			case OpUpload, OpConflictRemote, OpDeleteRemote, OpTrashRemote:
+				continue
+			}
+		}
+		out = append(out, op)
+	}
+	return out
 }
 
 func remoteSize(re *RemoteEntry) int64 {
@@ -764,11 +958,21 @@ func (e *SyncEngine) Apply(ctx context.Context, ops []Op) (*Result, error) {
 		DryRun:    e.opts.DryRun,
 	}
 
+	e.uploadsPaused = false
+	e.pauseReason = ""
+	if !e.opts.DryRun {
+		e.checkUploadBalance()
+	}
+
 	for i := 0; i < len(ops); i++ {
 		op := ops[i]
 		if err := ctx.Err(); err != nil {
 			res.Errors = append(res.Errors, err.Error())
 			break
+		}
+		if e.uploadsPaused && isUploadOp(op.Kind) {
+			res.Skipped++
+			continue
 		}
 		if e.opts.DryRun {
 			e.log("  %s", op)
@@ -801,6 +1005,10 @@ func (e *SyncEngine) Apply(ctx context.Context, ops []Op) (*Result, error) {
 			}
 		}
 		if err := e.applyOp(ctx, op, res); err != nil {
+			if e.pauseUploadsIfBalance(err) {
+				res.Skipped++
+				continue
+			}
 			msg := fmt.Sprintf("%s: %v", op.Path, explainSyncTransferError(err, op.Kind == OpUpload))
 			res.Errors = append(res.Errors, msg)
 			e.log("  error: %s", msg)
@@ -812,6 +1020,8 @@ func (e *SyncEngine) Apply(ctx context.Context, ops []Op) (*Result, error) {
 		}
 	}
 	res.Elapsed = time.Since(res.Started).Round(time.Millisecond).String()
+	res.UploadsPaused = e.uploadsPaused
+	res.PauseReason = e.pauseReason
 	if !e.opts.DryRun {
 		e.cfg.LastSync = time.Now()
 		if err := saveSyncConfig(e.cfg); err != nil {
@@ -830,9 +1040,9 @@ func (e *SyncEngine) applyOp(ctx context.Context, op Op, res *Result) error {
 		return e.doUpload(ctx, op.Path, res)
 	case OpDownload:
 		return e.doDownload(ctx, op.Path, res)
-	case OpDeleteLocal:
+	case OpDeleteLocal, OpTrashLocal:
 		return e.doDeleteLocal(op.Path, res)
-	case OpDeleteRemote:
+	case OpDeleteRemote, OpTrashRemote:
 		return e.doDeleteRemote(ctx, op.Path, res)
 	case OpConflictLocal:
 		return e.doConflictLocal(ctx, op.Path, op.Extra, res)
@@ -850,7 +1060,7 @@ func (e *SyncEngine) applyOp(ctx context.Context, op Op, res *Result) error {
 // superseded object is retained (as a version) or moved to trash, never
 // silently destroyed.
 func (e *SyncEngine) doUpload(ctx context.Context, p string, res *Result) error {
-	lf, ok := e.local[p]
+	lf, ok := e.localFileFor(p)
 	if !ok {
 		return fmt.Errorf("local file disappeared")
 	}
@@ -903,6 +1113,11 @@ func (e *SyncEngine) recordUploadResult(ctx context.Context, p string, lf localF
 	// ent.Conflict is deliberately preserved: the conflict copy still exists
 	// until the user resolves it, and overwriting the file locally does not.
 	e.state.applyRemoteEvent(p, info)
+	if retain := versionRetention(); retain >= 0 {
+		if err := e.prunePathVersions(ctx, p, info.ObjectID, retain); err != nil {
+			e.verbose("  version prune skipped for %s: %v", p, err)
+		}
+	}
 	res.Uploaded++
 	res.BytesUp += lf.Size
 	e.log("  ↑ %s (%s)", p, formatBytes(uint64(lf.Size)))
@@ -945,10 +1160,18 @@ func (e *SyncEngine) applyUploadBatch(ctx context.Context, ops []Op, res *Result
 		return
 	}
 
+	if e.uploadsPaused {
+		res.Skipped += len(reqs)
+		return
+	}
 	outcomes := e.rt.UploadBatch(ctx, reqs, nil)
 	for i, outcome := range outcomes {
 		p := paths[i]
 		if outcome.Err != nil {
+			if e.pauseUploadsIfBalance(outcome.Err) {
+				res.Skipped += len(outcomes) - i
+				break
+			}
 			msg := fmt.Sprintf("%s: %v", p, explainSyncTransferError(outcome.Err, true))
 			res.Errors = append(res.Errors, msg)
 			e.log("  error: %s", msg)
@@ -1057,6 +1280,12 @@ func (e *SyncEngine) doDownload(ctx context.Context, p string, res *Result) erro
 	}
 	mode := os.FileMode(0644)
 	dest := filepath.Join(e.cfg.LocalPath, filepath.FromSlash(p))
+	if lf, ok := e.localFileFor(p); ok && lf.Hash != "" && re.SHA256 != "" && lf.Hash != re.SHA256 {
+		// Never overwrite a local edit in place: keep the current bytes first.
+		if err := moveLocalToTrash(dest, e.cfg.LocalPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
 	n, err := e.rt.Download(ctx, info, dest, mode)
 	if err != nil {
 		return err
@@ -1087,7 +1316,19 @@ func (e *SyncEngine) doDownload(ctx context.Context, p string, res *Result) erro
 func (e *SyncEngine) doDeleteLocal(p string, res *Result) error {
 	e.clearConflictFor(p)
 	abs := filepath.Join(e.cfg.LocalPath, filepath.FromSlash(p))
-	if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+	if lf, ok := e.localFileFor(p); ok && e.editedSinceSync(p, lf) {
+		// The file changed after the last sync. Keep the bytes: move them
+		// aside under a conflict name instead of trashing an unseen edit.
+		conflict := e.uniqueConflictPath(p, conflictName(p, e.machine, syncNow()))
+		dest := filepath.Join(e.cfg.LocalPath, filepath.FromSlash(conflict))
+		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+			return err
+		}
+		if err := os.Rename(abs, dest); err != nil {
+			return err
+		}
+		e.log("  kept local edit of %s as %s", p, conflict)
+	} else if err := moveLocalToTrash(abs, e.cfg.LocalPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	e.pruneEmptyDirs(filepath.Dir(abs))
@@ -1106,25 +1347,19 @@ func (e *SyncEngine) doDeleteLocal(p string, res *Result) error {
 		e.state.Remote[p] = &RemoteEntry{Deleted: true, Updated: time.Now()}
 	}
 	res.Deleted++
-	e.log("  ✗ local %s", p)
+	res.Trashed++
+	e.log("  ✗ local %s (moved to trash)", p)
 	return e.state.save()
 }
 
-// doDeleteRemote pushes a local deletion as an object deletion, which the
-// indexer records as a tombstone so every machine sees it.
+// doDeleteRemote moves the remote object into the trash namespace, matching
+// `tessera delete`. The object stays pinned and recoverable.
 func (e *SyncEngine) doDeleteRemote(ctx context.Context, p string, res *Result) error {
 	e.clearConflictFor(p)
 	st := e.state.Entries[p]
 	re := e.state.Remote[p]
-	if re != nil && re.ObjectID != "" {
-		if err := e.rt.DeleteObject(ctx, re.ObjectID); err != nil {
-			return err
-		}
-	}
-	if st != nil && st.ObjectID != "" && (re == nil || st.ObjectID != re.ObjectID) {
-		if err := e.rt.DeleteObject(ctx, st.ObjectID); err != nil {
-			return err
-		}
+	if err := e.trashRemoteObject(ctx, p, re, st); err != nil {
+		return err
 	}
 	st = e.state.entry(p)
 	st.BaseSHA256 = ""
@@ -1141,8 +1376,56 @@ func (e *SyncEngine) doDeleteRemote(ctx context.Context, p string, res *Result) 
 		e.state.Remote[p] = &RemoteEntry{Deleted: true, Updated: time.Now()}
 	}
 	res.Deleted++
-	e.log("  ✗ remote %s", p)
+	res.Trashed++
+	e.log("  ✗ remote %s (moved to trash)", p)
 	return e.state.save()
+}
+
+func (e *SyncEngine) trashRemoteObject(ctx context.Context, rel string, re *RemoteEntry, st *EntryState) error {
+	if e.rt == nil {
+		return nil
+	}
+	info := PathInfo{Path: e.remotePath(rel), Name: path.Base(rel), Root: e.cfg.ID}
+	if re != nil && re.ObjectID != "" {
+		info.ObjectID = re.ObjectID
+		info.SHA256 = re.SHA256
+		info.Size = re.Size
+		info.ModTime = re.ModTime
+	} else if st != nil && st.ObjectID != "" {
+		info.ObjectID = st.ObjectID
+		info.SHA256 = st.BaseSHA256
+		info.Size = st.Size
+		info.ModTime = st.ModTime
+	} else {
+		return nil
+	}
+	if info.SHA256 == "" {
+		info.SHA256 = "unknown"
+	}
+	trashPath := path.Join(TrashPrefix, shortHash(info.SHA256), info.Path)
+	if _, err := e.rt.Reattach(ctx, info, trashPath, e.cfg.ID); err != nil {
+		return fmt.Errorf("move to trash: %w", err)
+	}
+	recordTrashEntry(TrashedEntry{
+		OriginalPath: info.Path,
+		TrashPath:    trashPath,
+		ObjectID:     info.ObjectID,
+		SHA256:       info.SHA256,
+		Size:         info.Size,
+		DeletedAt:    syncNow(),
+	})
+	if st != nil && st.ObjectID != "" && st.ObjectID != info.ObjectID {
+		other := PathInfo{ObjectID: st.ObjectID, Path: info.Path, SHA256: st.BaseSHA256, Size: st.Size, ModTime: st.ModTime, Root: e.cfg.ID}
+		if other.SHA256 == "" {
+			other.SHA256 = "unknown"
+		}
+		otherTrash := path.Join(TrashPrefix, shortHash(other.SHA256), other.Path+"-"+shortHash(st.ObjectID))
+		if _, err := e.rt.Reattach(ctx, other, otherTrash, e.cfg.ID); err != nil {
+			// A stale ledger id is not fatal: the live object is already in trash.
+			e.verbose("  could not trash earlier object %s: %v", shortHash(st.ObjectID), err)
+		}
+	}
+	return nil
 }
 
 // doConflictLocal keeps the remote version under a conflict name while leaving
@@ -1305,12 +1588,10 @@ func (e *SyncEngine) localPathForRemote(remote string) (string, bool) {
 	if rel == "" {
 		return "", false
 	}
-	for _, reserved := range []string{VersionsPrefix, TrashPrefix} {
-		if rel == reserved || strings.HasPrefix(rel, reserved+"/") {
-			return "", false
-		}
+	if isReservedSyncPath(rel) {
+		return "", false
 	}
-	return rel, true
+	return nfcPath(rel), true
 }
 
 // pathForObjectID finds the cached root-relative path for an object id.
@@ -1327,20 +1608,41 @@ func (e *SyncEngine) pathForObjectID(id string) string {
 // Repeated conflicts on the same file are not rare, and each one should remain
 // individually recoverable.
 func (e *SyncEngine) uniqueConflictPath(original, candidate string) string {
-	if _, taken := e.state.Remote[candidate]; !taken {
-		if _, onDisk := e.local[candidate]; !onDisk {
-			return candidate
+	taken := func(p string) bool {
+		if _, ok := e.state.Remote[p]; ok {
+			return true
 		}
+		if _, ok := e.localFileFor(p); ok {
+			return true
+		}
+		if e.cfg != nil && e.cfg.LocalPath != "" {
+			if _, err := os.Lstat(filepath.Join(e.cfg.LocalPath, filepath.FromSlash(p))); err == nil {
+				return true
+			}
+		}
+		return false
+	}
+	if !taken(candidate) {
+		return candidate
 	}
 	ext := path.Ext(candidate)
 	base := strings.TrimSuffix(candidate, ext)
-	return fmt.Sprintf("%s-%d%s", base, time.Now().Unix(), ext)
+	for n := 2; n < 10000; n++ {
+		next := fmt.Sprintf("%s %d%s", base, n, ext)
+		if !taken(next) {
+			return next
+		}
+	}
+	return fmt.Sprintf("%s %d%s", base, syncNow().Unix(), ext)
 }
 
-// conflictMarker is the phrase every conflict copy filename contains. It makes
-// a conflict copy recognisable on machines that only received it, which is what
-// lets every peer report the same conflict.
-const conflictMarker = " (conflicted copy, "
+// conflictMarker is the phrase every current conflict copy filename contains.
+// conflictMarkerLegacy is the older spelling, still recognised so copies
+// already on disk keep being reported as conflicts.
+const (
+	conflictMarker       = " (conflict "
+	conflictMarkerLegacy = " (conflicted copy, "
+)
 
 // recordConflictIfCopy records p as a conflict copy of its original path when
 // the original is known to the remote view. Recording is idempotent, so every
@@ -1358,32 +1660,34 @@ func (e *SyncEngine) recordConflictIfCopy(p string) {
 // isConflictCopy reports whether a path names a conflict copy, and returns the
 // original path it belongs to.
 func isConflictCopy(p string) (string, bool) {
-	i := strings.Index(p, conflictMarker)
-	if i <= 0 {
-		return "", false
+	for _, marker := range []string{conflictMarker, conflictMarkerLegacy} {
+		i := strings.Index(p, marker)
+		if i <= 0 {
+			continue
+		}
+		rest := p[i+len(marker):]
+		j := strings.LastIndex(rest, ")")
+		if j < 0 {
+			continue
+		}
+		original := p[:i] + path.Ext(p)
+		return original, true
 	}
-	rest := p[i+len(conflictMarker):]
-	j := strings.LastIndex(rest, ")")
-	if j < 0 {
-		return "", false
-	}
-	original := p[:i] + path.Ext(p)
-	return original, true
+	return "", false
 }
 
-// conflictName builds a conflict copy path that includes the machine that
-// produced the losing copy, so the two versions are self-describing.
+// conflictName builds a conflict copy path:
+//
+//	name (conflict <device> <YYYY-MM-DD>).ext
 func conflictName(p, machine string, at time.Time) string {
-	if machine == "" {
-		machine = "other"
-	}
+	machine = sanitizeFileToken(machine)
 	if at.IsZero() {
-		at = time.Now()
+		at = syncNow()
 	}
-	stamp := at.UTC().Format("2006-01-02-150405")
+	stamp := at.UTC().Format("2006-01-02")
 	ext := path.Ext(p)
 	base := strings.TrimSuffix(p, ext)
-	return fmt.Sprintf("%s (conflicted copy, %s %s)%s", base, machine, stamp, ext)
+	return fmt.Sprintf("%s (conflict %s %s)%s", base, machine, stamp, ext)
 }
 
 // SyncOnce runs a full reconcile for one root.
@@ -1730,8 +2034,86 @@ func (e *SyncEngine) doMove(src, dst string, res *Result) error {
 		RelPath: dst, AbsPath: dstAbs, Size: lf.Size, Hash: lf.Hash,
 		ModTime: lf.ModTime, Mode: lf.Mode,
 	}
+	if e.localByKey != nil {
+		delete(e.localByKey, pathKey(src))
+		e.localByKey[pathKey(dst)] = dst
+	}
 
 	res.Moved++
 	e.log("  ↪ %s → %s", src, dst)
 	return e.state.save()
+}
+
+func isUploadOp(k OpKind) bool {
+	return k == OpUpload || k == OpConflictRemote || k == OpConflictLocal
+}
+
+const lowBalancePauseMessage = "Uploads paused: the account balance is too low. Downloads will continue. Top up with 'tessera topup', then sync again."
+
+func (e *SyncEngine) checkUploadBalance() {
+	if e.opts.BalanceCheck != nil {
+		if err := e.opts.BalanceCheck(); err != nil {
+			e.pauseUploadsIfBalance(err)
+			if !e.uploadsPaused {
+				e.uploadsPaused = true
+				e.pauseReason = lowBalancePauseMessage
+				e.log("%s", lowBalancePauseMessage)
+			}
+		}
+		return
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return
+	}
+	if err := refuseUploadIfBlocked(cfg); err != nil {
+		e.uploadsPaused = true
+		e.pauseReason = lowBalancePauseMessage
+		e.log("%s", lowBalancePauseMessage)
+	}
+}
+
+func (e *SyncEngine) pauseUploadsIfBalance(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := asPaymentRequired(err); !ok && !isFundsError(err) && !isAccountBlockedError(err) {
+		return false
+	}
+	if !e.uploadsPaused {
+		e.uploadsPaused = true
+		e.pauseReason = lowBalancePauseMessage
+		e.log("%s", lowBalancePauseMessage)
+	}
+	return true
+}
+
+func isAccountBlockedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "uploads are not possible") ||
+		strings.Contains(s, "account paused") ||
+		strings.Contains(s, "insufficient balance") ||
+		strings.Contains(s, "top up to continue")
+}
+
+// uploadBackoff is the wait used by sync watch after a low-balance pause.
+// It doubles from the normal interval up to 15 minutes.
+func uploadBackoff(base time.Duration, failures int) time.Duration {
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	if failures <= 0 {
+		return base
+	}
+	d := base
+	for i := 0; i < failures; i++ {
+		d *= 2
+		if d >= 15*time.Minute {
+			return 15 * time.Minute
+		}
+	}
+	return d
 }

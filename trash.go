@@ -14,8 +14,8 @@ import (
 
 // TrashPrefix is the reserved remote namespace for soft-deleted files. They
 // stay pinned (and therefore recoverable) until the user purges them
-// ('trash rm', 'trash empty'). Nothing expires them automatically: expireTrash
-// only ran from folder sync, which is retired.
+// ('trash rm', 'trash empty'). Folder sync moves deleted files here instead
+// of unpinning them.
 const TrashPrefix = ".tessera-trash"
 
 // TrashedEntry records a soft deletion so restore does not need a rescan.

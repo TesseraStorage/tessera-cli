@@ -16,8 +16,13 @@ type SyncConfig struct {
 	ID           string `json:"id"`
 	LocalPath    string `json:"local_path"`
 	RemotePrefix string `json:"remote_prefix"`
-	// ConflictPolicy is "newest" (default) or "keep-both".
+	// ConflictPolicy is "keep-both" (default), "newest", "local", or "remote".
 	ConflictPolicy string `json:"conflict_policy,omitempty"`
+	// Mode is "two-way" (default), "backup", or "pull".
+	Mode string `json:"mode,omitempty"`
+	// DeleteRemote lets backup mode trash remote objects when a local file
+	// is deleted. Two-way mode always trashes; pull mode never does.
+	DeleteRemote bool `json:"delete_remote,omitempty"`
 	// Ignore holds extra ignore patterns on top of .tesseraignore.
 	Ignore []string `json:"ignore,omitempty"`
 	// CreatedAt / LastSync are informational.
@@ -436,7 +441,8 @@ func addRoot(localPath, remotePrefix string) (*SyncConfig, error) {
 		ID:             randomHex(8),
 		LocalPath:      abs,
 		RemotePrefix:   prefix,
-		ConflictPolicy: conflictNewest,
+		ConflictPolicy: defaultConflictPolicy,
+		Mode:           modeTwoWay,
 		CreatedAt:      time.Now(),
 	}
 	if err := saveSyncConfig(cfg); err != nil {

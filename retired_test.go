@@ -13,18 +13,23 @@ import (
 // the per-command help, and their message names the command.
 func TestNotAvailableYetCommandsHiddenFromHelp(t *testing.T) {
 	low := strings.ToLower(usageText)
-	for _, bad := range []string{"{exe} share", "{exe} fetch", "{exe} sync", "{exe} folder", "{exe} service", "folders & sync", "anyone with the link", "renames are cheap"} {
+	for _, bad := range []string{"{exe} share", "{exe} fetch", "anyone with the link"} {
 		if strings.Contains(low, bad) {
 			t.Errorf("usage text still mentions %q", bad)
 		}
 	}
-	for _, h := range commandHelp {
-		l := strings.ToLower(h)
-		if strings.Contains(l, "tessera sync") || strings.Contains(l, "anyone with the link") || strings.Contains(l, "renames are cheap") {
-			t.Errorf("command help still points at sync/share: %q", h)
+	for _, want := range []string{"{exe} sync", "{exe} folder", "{exe} service"} {
+		if !strings.Contains(usageText, want) {
+			t.Errorf("usage text missing %q", want)
 		}
 	}
-	for _, c := range []string{"sync", "folder", "share", "fetch", "service"} {
+	for _, h := range commandHelp {
+		l := strings.ToLower(h)
+		if strings.Contains(l, "anyone with the link") {
+			t.Errorf("command help still points at share: %q", h)
+		}
+	}
+	for _, c := range []string{"share", "fetch"} {
 		m := notAvailableYetMessage(c)
 		if !strings.Contains(m, "not available yet") || !strings.Contains(m, " "+c+"'") {
 			t.Errorf("message for %s: %q", c, m)
@@ -45,10 +50,8 @@ func TestNotAvailableYetCommandsExitNonZero(t *testing.T) {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	cases := [][]string{
-		{"sync"}, {"sync", "add", ".", "--as", "x"}, {"sync", "watch"}, {"sync", "--help"},
-		{"folder", "add"}, {"folder"}, {"share", "a.txt"}, {"share", "--help"},
+		{"share", "a.txt"}, {"share", "--help"},
 		{"fetch", "https://example.com/x"}, {"fetch"},
-		{"service", "install", "--yes"}, {"service", "start"},
 	}
 	for _, args := range cases {
 		cmd := exec.Command(bin, args...)

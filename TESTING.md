@@ -7,7 +7,7 @@ two-machine end-to-end scenario that exercises a real account.
 
 ```bash
 go test ./...
-go test -race ./...     # optional
+go test -race ./...
 ```
 
 These cover the parts where a mistake costs data:
@@ -15,6 +15,7 @@ These cover the parts where a mistake costs data:
 | Test | What it protects |
 |---|---|
 | `TestPlanReconcileTable` | The full three-way reconciliation table: upload, download, local delete, remote delete, conflicts under both policies |
+| `TestSyncScenarios` | Declarative fixtures in `testdata/sync-scenarios/` covering keep-both, trash, modes, ignores, low balance, and path hygiene |
 | `TestRemoteDeleteIsNotResurrectedByLocalCopy` | Regression: a deleted file must not be pushed back up by a machine that still has a copy |
 | `TestLocalEditBeatsRemoteDeleteWhenClearlyNewer` | The one exception — an edit made after the delete wins |
 | `TestUnseenTombstoneIsAChange` | Deletion detection must not depend on current remote liveness |

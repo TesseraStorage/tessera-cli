@@ -108,16 +108,17 @@ $B sync --root "$ROOT_B" 2>&1 | tail -2
 chk "rename arrived on B" "$(cat "$WIN/tessera/macos/Documents/renamed-report.txt" 2>/dev/null)" "second report"
 [ -e "$WIN/tessera/macos/Documents/report2.txt" ] && bad "old name still present on B" || ok "old name gone on B"
 
-step "10. conflict: newest wins by default"
+step "10. conflict: keep-both is the default"
 echo "A v1" > "$MAC/Documents/conflict.txt"; $A sync --root "$ROOT_ID" >/dev/null 2>&1
 $B sync --root "$ROOT_B" >/dev/null 2>&1
 sleep 1.2
-echo "B newer" > "$WIN/tessera/macos/Documents/conflict.txt"; $B sync --root "$ROOT_B" >/dev/null 2>&1
+echo "B edit" > "$WIN/tessera/macos/Documents/conflict.txt"; $B sync --root "$ROOT_B" >/dev/null 2>&1
 sleep 1.2
-echo "A newest" > "$MAC/Documents/conflict.txt"; $A sync --root "$ROOT_ID" >/dev/null 2>&1
+echo "A edit" > "$MAC/Documents/conflict.txt"; $A sync --root "$ROOT_ID" >/dev/null 2>&1
 $B sync --root "$ROOT_B" >/dev/null 2>&1
 $A sync --root "$ROOT_ID" >/dev/null 2>&1
-chk "newest wins converged" "$(cat "$WIN/tessera/macos/Documents/conflict.txt")" "A newest"
+CONF_DEFAULT=$($A sync conflicts 2>&1 | head -5)
+chkcontains "default keep-both recorded" "$CONF_DEFAULT" "conflict"
 
 step "11. conflict: keep-both policy"
 mkdir -p "$MAC/keepboth" "$WIN/keepboth"
@@ -133,7 +134,7 @@ $A sync --root "$KA" >/dev/null 2>&1; $B sync --root "$KB" >/dev/null 2>&1; $A s
 echo "--- mac keepboth ---"; ls "$MAC/keepboth"
 echo "--- windows keepboth ---"; ls "$WIN/keepboth"
 CONF=$($A sync conflicts 2>&1 | head -5)
-chkcontains "conflict copy recorded" "$CONF" "conflicted copy"
+chkcontains "conflict copy recorded" "$CONF" "conflict"
 N=$(ls "$WIN/keepboth" | wc -l | tr -d ' ')
 chk "both versions present on windows" "$N" "2"
 

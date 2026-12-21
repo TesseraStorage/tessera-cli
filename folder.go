@@ -62,9 +62,9 @@ Usage:
   %s folder watch            Keep syncing in this terminal (--interval, --verbose)
   %s folder remove <path>    Stop syncing (files are kept)
 
-Drag files into the folder with Finder/Explorer and they upload. Files
-changed on another machine appear automatically. Deleting removes them
-everywhere.
+Drag files into the folder and they upload. Files changed on another
+machine appear automatically. Deleting a file moves the other copy to
+the trash so it can be restored.
 
 IMPORTANT: 'folder add' syncs once and then returns. Nothing watches the
 folder until you install the watcher, which it will offer to do.
