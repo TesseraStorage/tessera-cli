@@ -65,6 +65,15 @@ func (fs *FS) Open(p string, flag int, perm os.FileMode) (*Handle, error) {
 	if !needStage {
 		return h, nil
 	}
+	unlock := fs.lockPath(p)
+	defer unlock()
+	fs.mu.Lock()
+	if n, ok := fs.nodes[p]; ok {
+		staging = n.staging
+		baseID, baseSHA = n.obj.ID, n.obj.SHA256
+		h.baseID, h.baseSHA = baseID, baseSHA
+	}
+	fs.mu.Unlock()
 	if staging == "" {
 		staging = fs.stagingPath(p)
 		if err := fs.materialize(p, staging, flag&os.O_TRUNC != 0); err != nil {
@@ -75,6 +84,9 @@ func (fs *FS) Open(p string, flag int, perm os.FileMode) (*Handle, error) {
 			cur.staging = staging
 		}
 		fs.mu.Unlock()
+	}
+	if err := fs.writeStagingMeta(p, staging, baseID, baseSHA); err != nil {
+		return nil, err
 	}
 	openFlag := os.O_RDWR | os.O_CREATE
 	if flag&os.O_TRUNC != 0 {

@@ -41,9 +41,14 @@ func cmdUnmount(args []string) {
 	if len(pos) < 1 {
 		usageError("unmount <mountpoint>")
 	}
-	if err := unmountPath(pos[0]); err != nil {
+	if err := unmountPath(pos[0], unmountOpts{force: hasFlag(args, "--force"), drainTimeout: mountDrainTimeout(args)}); err != nil {
 		fatal("%v", err)
 	}
+}
+
+type unmountOpts struct {
+	force        bool
+	drainTimeout time.Duration
 }
 
 type mountOpts struct {
@@ -57,6 +62,7 @@ type mountOpts struct {
 	allowOther   bool
 	webdavAddr   string
 	persistCache bool
+	drainTimeout time.Duration
 }
 
 func parseMountArgs(args []string) (mountOpts, error) {
@@ -89,6 +95,15 @@ func parseMountArgs(args []string) (mountOpts, error) {
 			return o, fmt.Errorf("--poll-interval must be a duration such as 5s")
 		}
 		o.pollInterval = d
+	}
+	if v, ok := flagValue(args, "--drain-timeout"); ok {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return o, fmt.Errorf("--drain-timeout must be a duration such as 5m")
+		}
+		o.drainTimeout = d
+	} else {
+		o.drainTimeout = mountDrainTimeout(args)
 	}
 	if v, ok := flagValue(args, "--webdav-addr"); ok {
 		o.webdavAddr = v
@@ -160,14 +175,15 @@ func runMount(opts mountOpts) error {
 
 	cfg, _ := loadConfig()
 	fs, err := vfs.New(store, vfs.Options{
-		Prefix:       opts.prefix,
-		CacheDir:     cacheDir,
-		StagingDir:   stagingDir,
-		CacheSize:    opts.cacheSize,
-		PollInterval: opts.pollInterval,
-		ReadOnly:     opts.readOnly,
-		PersistCache: opts.persistCache,
-		Device:       machineName(),
+		Prefix:          opts.prefix,
+		CacheDir:        cacheDir,
+		StagingDir:      stagingDir,
+		CacheSize:       opts.cacheSize,
+		PollInterval:    opts.pollInterval,
+		ReadOnly:        opts.readOnly,
+		PersistCache:    opts.persistCache,
+		ShutdownTimeout: opts.drainTimeout,
+		Device:          machineName(),
 		Log: func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, format+"\n", args...)
 		},
@@ -247,6 +263,7 @@ func runMount(opts mountOpts) error {
 		PID:        os.Getpid(),
 		ReadOnly:   opts.readOnly,
 		CacheDir:   cacheDir,
+		StagingDir: stagingDir,
 		StartedAt:  time.Now(),
 	}
 	_ = saveMountRecord(rec)
@@ -273,20 +290,32 @@ func runMount(opts mountOpts) error {
 		<-sig
 	}
 
-	if fs.PendingCount() > 0 {
+	if fs.PendingCount() > 0 || fs.StagedCount() > 0 {
 		fmt.Println("Finishing uploads…")
 	}
-	if err := fs.Close(); err != nil {
-		fmt.Fprintf(os.Stderr, "Some files could not be uploaded before unmount: %v\n", err)
+	closeErr := fs.Close()
+	if closeErr != nil {
+		left := countStagingPayloads(stagingDir)
+		fmt.Fprintf(os.Stderr, "Some files could not be uploaded before unmount: %v\n", closeErr)
+		if left > 0 {
+			fmt.Fprintf(os.Stderr, "%d file(s) remain unsynced in staging.\n", left)
+		}
 	}
 
 	fmt.Println("Unmounting…")
+	var unmountErr error
 	if protocol == "fuse" && fuseSrv != nil {
-		_ = fuseSrv.Close()
+		unmountErr = fuseSrv.Close()
 	} else if needOS && !headless {
-		_ = osUnmount(protocol, opts.mountpoint)
+		unmountErr = osUnmount(protocol, opts.mountpoint)
 	}
-	return nil
+	if unmountErr != nil {
+		if closeErr != nil {
+			return fmt.Errorf("%v; also could not detach the mount: %w", closeErr, unmountErr)
+		}
+		return unmountErr
+	}
+	return closeErr
 }
 
 func printMountReady(opts mountOpts, protocol, addr string, fs *vfs.FS) {
@@ -307,7 +336,7 @@ func printMountReady(opts mountOpts, protocol, addr string, fs *vfs.FS) {
 	}
 }
 
-func unmountPath(mountpoint string) error {
+func unmountPath(mountpoint string, opts unmountOpts) error {
 	rec, ok, err := findMountRecord(mountpoint)
 	if err != nil {
 		return err
@@ -320,29 +349,129 @@ func unmountPath(mountpoint string) error {
 		fmt.Printf("Unmounted %s.\n", mountpoint)
 		return nil
 	}
+
+	stagingDir := rec.StagingDir
+	if stagingDir == "" && rec.CacheDir != "" {
+		stagingDir = filepath.Join(filepath.Dir(rec.CacheDir), "staging")
+	}
+	timeout := opts.drainTimeout
+	if timeout <= 0 {
+		timeout = mountDrainTimeout(nil)
+	}
+
+	timedOut := false
+	forced := opts.force
 	if rec.PID > 0 && rec.PID != os.Getpid() && processAlive(rec.PID) {
 		proc, err := os.FindProcess(rec.PID)
 		if err == nil {
 			_ = proc.Signal(syscall.SIGTERM)
-			// The mount drains pending uploads on SIGTERM (up to 60s).
-			deadline := time.Now().Add(75 * time.Second)
-			for time.Now().Before(deadline) && processAlive(rec.PID) {
-				time.Sleep(100 * time.Millisecond)
+			if forced {
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) && processAlive(rec.PID) {
+					time.Sleep(100 * time.Millisecond)
+				}
+			} else {
+				started := time.Now()
+				lastProgress := time.Now()
+				lastLeft := countStagingPayloads(stagingDir)
+				notified := false
+				for processAlive(rec.PID) {
+					if !notified && time.Since(started) >= 2*time.Second {
+						fmt.Println("Waiting for pending uploads to finish...")
+						notified = true
+					}
+					left := countStagingPayloads(stagingDir)
+					if left < lastLeft {
+						lastLeft = left
+						lastProgress = time.Now()
+					}
+					if time.Since(lastProgress) >= timeout {
+						timedOut = true
+						break
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
 			}
 			if processAlive(rec.PID) {
 				_ = proc.Kill()
+				killDeadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(killDeadline) && processAlive(rec.PID) {
+					time.Sleep(50 * time.Millisecond)
+				}
 			}
 		}
 	}
+
+	var detachErr error
 	if rec.Protocol == "fuse" || rec.Protocol == "nfs" || rec.Protocol == "webdav" {
-		_ = osUnmount(rec.Protocol, rec.Mountpoint)
+		detachErr = osUnmount(rec.Protocol, rec.Mountpoint)
+	} else {
+		detachErr = osUnmount("auto", rec.Mountpoint)
 	}
+
+	left := countStagingPayloads(stagingDir)
 	if rec.CacheDir != "" {
 		_ = os.RemoveAll(rec.CacheDir)
 	}
 	removeMountRecord(rec.ID)
+
+	if left > 0 {
+		msg := fmt.Sprintf("%d file(s) remain unsynced in staging", left)
+		if forced {
+			msg = "forced unmount: " + msg
+		} else if timedOut {
+			msg = "unmount drain timed out: " + msg
+		}
+		if detachErr != nil {
+			return fmt.Errorf("%s; the kernel mount may still need a manual detach: %v", msg, detachErr)
+		}
+		fmt.Fprintf(os.Stderr, "Unmounted %s, but %s.\n", mountpoint, msg)
+		return fmt.Errorf("%s", msg)
+	}
+	if timedOut {
+		msg := "unmount drain timed out before the mount process finished"
+		if detachErr != nil {
+			return fmt.Errorf("%s; the kernel mount may still need a manual detach: %v", msg, detachErr)
+		}
+		return fmt.Errorf("%s", msg)
+	}
+	if detachErr != nil {
+		return detachErr
+	}
 	fmt.Printf("Unmounted %s.\n", mountpoint)
 	return nil
+}
+
+func mountDrainTimeout(args []string) time.Duration {
+	if v, ok := flagValue(args, "--drain-timeout"); ok {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("TESSERA_MOUNT_DRAIN_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return vfs.DefaultShutdownTimeout
+}
+
+func countStagingPayloads(dir string) int {
+	if dir == "" {
+		return 0
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range ents {
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 func openMountStore() (vfs.Store, func(), error) {

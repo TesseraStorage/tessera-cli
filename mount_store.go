@@ -88,19 +88,32 @@ func (s *remoteVFSStore) Upload(ctx context.Context, p string, r io.Reader, size
 		ModTime:   mtime,
 		Root:      s.root,
 	}
+	info, err := s.rt.Upload(ctx, req, nil)
+	if err != nil {
+		return vfs.Object{}, err
+	}
+	return pathInfoToVFS(info), nil
+}
+
+func (s *remoteVFSStore) CommitIndex(ctx context.Context, obj vfs.Object) error {
+	info := vfsToPathInfo(obj)
+	info.Root = s.root
 	deadline := time.Now().Add(30 * time.Second)
 	backoff := 20 * time.Millisecond
 	for {
-		info, err := s.rt.Upload(ctx, req, nil)
+		err := updateIndex(func(idx *Index) error {
+			idx.put(info)
+			return nil
+		})
 		if err == nil {
-			return pathInfoToVFS(info), nil
+			return nil
 		}
 		if !isIndexLockError(err) || time.Now().After(deadline) {
-			return vfs.Object{}, err
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			return vfs.Object{}, ctx.Err()
+			return ctx.Err()
 		case <-time.After(backoff):
 		}
 		if backoff < time.Second {

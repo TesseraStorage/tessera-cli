@@ -389,11 +389,33 @@ func stagingFileCount(t *testing.T, dir string) int {
 	}
 	n := 0
 	for _, e := range ents {
-		if !e.IsDir() {
-			n++
+		if e.IsDir() {
+			continue
 		}
+		name := e.Name()
+		if strings.HasSuffix(name, ".json") {
+			continue
+		}
+		n++
 	}
 	return n
+}
+
+func writeBurstFiles(t *testing.T, fs *FS, n int, prefix, payloadPrefix string) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		name := prefix + itoa(i) + ".txt"
+		h, err := fs.Open(name, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Write([]byte(payloadPrefix + itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestCloseDrainsBurstWritesAndClearsStaging(t *testing.T) {
@@ -444,14 +466,6 @@ func TestCloseDrainsBurstWritesAndClearsStaging(t *testing.T) {
 	}
 }
 
-// lockyStore fails Upload when another Upload is already in flight, matching
-// the fail-fast shared index lock used by production uploads.
-type lockyStore struct {
-	*MemStore
-	inFlight atomicInt
-	overlaps atomicInt
-}
-
 type atomicInt struct {
 	mu sync.Mutex
 	n  int
@@ -470,61 +484,280 @@ func (a *atomicInt) load() int {
 	return a.n
 }
 
-func (s *lockyStore) Upload(ctx context.Context, p string, r io.Reader, size int64, mtime time.Time) (Object, error) {
-	if s.inFlight.add(1) > 1 {
-		s.overlaps.add(1)
-		s.inFlight.add(-1)
-		return Object{}, errString("cannot take index lock: already held")
+func (a *atomicInt) max(v int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if v > a.n {
+		a.n = v
 	}
-	defer s.inFlight.add(-1)
-	time.Sleep(8 * time.Millisecond)
-	return s.MemStore.Upload(ctx, p, r, size, mtime)
 }
 
 type errString string
 
 func (e errString) Error() string { return string(e) }
 
-func TestBurstWritesSerializeUploadsAgainstIndexLock(t *testing.T) {
-	store := &lockyStore{MemStore: NewMemStore()}
-	fs := testFS(t, store, Options{Debounce: 15 * time.Millisecond})
+// slowIndexStore simulates a 200ms Sia upload that may run concurrently, plus a
+// fail-fast index lock that must be held only for the metadata commit.
+type slowIndexStore struct {
+	*MemStore
+	delay        time.Duration
+	uploadFlight atomicInt
+	maxUpload    atomicInt
+	indexHeld    atomicInt
+	indexErrors  atomicInt
+	commits      atomicInt
+}
 
-	const n = 24
+func (s *slowIndexStore) Upload(ctx context.Context, p string, r io.Reader, size int64, mtime time.Time) (Object, error) {
+	n := s.uploadFlight.add(1)
+	s.maxUpload.max(n)
+	defer s.uploadFlight.add(-1)
+	if s.delay > 0 {
+		time.Sleep(s.delay)
+	}
+	return s.MemStore.Upload(ctx, p, r, size, mtime)
+}
+
+func (s *slowIndexStore) CommitIndex(ctx context.Context, obj Object) error {
+	if s.indexHeld.add(1) > 1 {
+		s.indexErrors.add(1)
+		s.indexHeld.add(-1)
+		return errString("cannot take index lock: already held")
+	}
+	defer s.indexHeld.add(-1)
+	s.commits.add(1)
+	time.Sleep(2 * time.Millisecond)
+	return nil
+}
+
+func TestBurstUploadsRunInParallelWithoutIndexLockErrors(t *testing.T) {
+	const n = 12
+	delay := 200 * time.Millisecond
+	store := &slowIndexStore{MemStore: NewMemStore(), delay: delay}
+	fs := testFS(t, store, Options{Debounce: time.Hour, UploadWorkers: 4})
+
+	start := time.Now()
+	writeBurstFiles(t, fs, n, "burst-", "payload-")
+	if err := fs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(start)
+	serial := time.Duration(n) * delay
+	if elapsed >= serial {
+		t.Fatalf("burst upload took %s; serialized uploads would take at least %s", elapsed, serial)
+	}
+	if store.maxUpload.load() < 2 {
+		t.Fatalf("max concurrent uploads = %d, want parallel workers", store.maxUpload.load())
+	}
+	if store.indexErrors.load() != 0 {
+		t.Fatalf("index lock errors = %d, want 0", store.indexErrors.load())
+	}
+	if store.commits.load() != n {
+		t.Fatalf("index commits = %d, want %d", store.commits.load(), n)
+	}
 	for i := 0; i < n; i++ {
-		name := "lock-" + itoa(i) + ".txt"
-		h, err := fs.Open(name, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+		name := "burst-" + itoa(i) + ".txt"
+		got, ok := store.Content(name)
+		want := "payload-" + itoa(i)
+		if !ok || got != want {
+			t.Fatalf("%s = %q ok=%v, want %q", name, got, ok, want)
+		}
+	}
+}
+
+func TestSamePathWritesStayOrdered(t *testing.T) {
+	store := &slowIndexStore{MemStore: NewMemStore(), delay: 80 * time.Millisecond}
+	fs := testFS(t, store, Options{Debounce: time.Hour, UploadWorkers: 4})
+
+	for i := 0; i < 5; i++ {
+		h, err := fs.Open("same.txt", os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h.Write([]byte("v" + itoa(i))); err != nil {
+		if _, err := h.Write([]byte("version-" + itoa(i))); err != nil {
 			t.Fatal(err)
 		}
 		if err := h.Close(); err != nil {
 			t.Fatal(err)
 		}
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		missing := 0
-		for i := 0; i < n; i++ {
-			if _, ok := store.Content("lock-" + itoa(i) + ".txt"); !ok {
-				missing++
-			}
+		if err := fs.FlushNow("same.txt"); err != nil {
+			t.Fatal(err)
 		}
-		if missing == 0 {
-			break
+	}
+	got, ok := store.Content("same.txt")
+	if !ok || got != "version-4" {
+		t.Fatalf("content = %q ok=%v, want latest version-4", got, ok)
+	}
+}
+
+func TestCloseDrainsTwelveSlowUploadsAndClearsStaging(t *testing.T) {
+	store := &slowIndexStore{MemStore: NewMemStore(), delay: 50 * time.Millisecond}
+	dir := t.TempDir()
+	staging := dir + "/staging"
+	fs, err := New(store, Options{
+		CacheDir:      dir + "/cache",
+		StagingDir:    staging,
+		Debounce:      time.Hour,
+		PollInterval:  time.Hour,
+		Device:        "testhost",
+		UploadWorkers: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 12
+	writeBurstFiles(t, fs, n, "drain-", "payload-")
+	if stagingFileCount(t, staging) == 0 {
+		t.Fatal("expected staged files before Close")
+	}
+	if err := fs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if left := stagingFileCount(t, staging); left != 0 {
+		t.Fatalf("staging still has %d files after Close", left)
+	}
+	for i := 0; i < n; i++ {
+		name := "drain-" + itoa(i) + ".txt"
+		got, ok := store.Content(name)
+		want := "payload-" + itoa(i)
+		if !ok || got != want {
+			t.Fatalf("%s = %q ok=%v, want %q", name, got, ok, want)
+		}
+	}
+}
+
+type hangStore struct {
+	*MemStore
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *hangStore) Upload(ctx context.Context, p string, r io.Reader, size int64, mtime time.Time) (Object, error) {
+	select {
+	case <-s.started:
+	default:
+		close(s.started)
+	}
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return Object{}, ctx.Err()
+	}
+	return s.MemStore.Upload(ctx, p, r, size, mtime)
+}
+
+func TestCloseTimeoutLeavesStagingAndReturnsError(t *testing.T) {
+	store := &hangStore{MemStore: NewMemStore(), started: make(chan struct{}), release: make(chan struct{})}
+	dir := t.TempDir()
+	staging := dir + "/staging"
+	fs, err := New(store, Options{
+		CacheDir:        dir + "/cache",
+		StagingDir:      staging,
+		Debounce:        time.Hour,
+		PollInterval:    time.Hour,
+		Device:          "testhost",
+		ShutdownTimeout: 150 * time.Millisecond,
+		UploadTimeout:   2 * time.Second,
+		UploadWorkers:   1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeBurstFiles(t, fs, 3, "stuck-", "payload-")
+	err = fs.Close()
+	close(store.release)
+	if err == nil {
+		t.Fatal("Close should fail when uploads cannot finish before the drain timeout")
+	}
+	if left := stagingFileCount(t, staging); left == 0 {
+		t.Fatal("timed-out Close must leave unsynced files in staging")
+	}
+}
+
+func TestCloseResetsDrainDeadlineWhenUploadsProgress(t *testing.T) {
+	store := &slowIndexStore{MemStore: NewMemStore(), delay: 120 * time.Millisecond}
+	dir := t.TempDir()
+	fs, err := New(store, Options{
+		CacheDir:        dir + "/cache",
+		StagingDir:      dir + "/staging",
+		Debounce:        time.Hour,
+		PollInterval:    time.Hour,
+		Device:          "testhost",
+		ShutdownTimeout: 350 * time.Millisecond,
+		UploadWorkers:   1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 5
+	writeBurstFiles(t, fs, n, "progress-", "payload-")
+	start := time.Now()
+	if err := fs.Close(); err != nil {
+		t.Fatalf("Close aborted a healthy drain after %s: %v", time.Since(start), err)
+	}
+	for i := 0; i < n; i++ {
+		name := "progress-" + itoa(i) + ".txt"
+		if _, ok := store.Content(name); !ok {
+			t.Fatalf("%s missing after Close", name)
+		}
+	}
+}
+
+func TestLeftoverStagingFilesRecoverOnNextMount(t *testing.T) {
+	store := NewMemStore()
+	dir := t.TempDir()
+	staging := filepath.Join(dir, "staging")
+	if err := os.MkdirAll(staging, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := New(store, Options{
+		CacheDir:     filepath.Join(dir, "cache1"),
+		StagingDir:   staging,
+		Debounce:     time.Hour,
+		PollInterval: time.Hour,
+		Device:       "testhost",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := first.Open("orphan.txt", os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Write([]byte("recover-me")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if stagingFileCount(t, staging) == 0 {
+		t.Fatal("expected a staged file before crash")
+	}
+	// Simulate a crash: drop the in-memory FS without draining uploads.
+	first.abandon()
+
+	second, err := New(store, Options{
+		CacheDir:     filepath.Join(dir, "cache2"),
+		StagingDir:   staging,
+		Debounce:     20 * time.Millisecond,
+		PollInterval: time.Hour,
+		Device:       "testhost",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok := store.Content("orphan.txt"); ok && got == "recover-me" {
+			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	for i := 0; i < n; i++ {
-		name := "lock-" + itoa(i) + ".txt"
-		if _, ok := store.Content(name); !ok {
-			t.Fatalf("%s never uploaded (overlaps=%d)", name, store.overlaps.load())
-		}
-	}
-	if store.overlaps.load() != 0 {
-		t.Fatalf("uploads overlapped %d times; pending flushes must be serialized", store.overlaps.load())
-	}
+	t.Fatal("leftover staged file was not recovered and uploaded on remount")
 }
 
 type flakyStore struct {

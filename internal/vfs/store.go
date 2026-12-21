@@ -19,8 +19,11 @@ const (
 	DefaultDebounce = 1500 * time.Millisecond
 	// DefaultUploadTimeout is the per-upload deadline for a staged write.
 	DefaultUploadTimeout = 60 * time.Second
-	// DefaultShutdownTimeout is how long Close waits for pending uploads.
-	DefaultShutdownTimeout = 60 * time.Second
+	// DefaultShutdownTimeout is how long Close waits for pending uploads
+	// while they continue to make progress.
+	DefaultShutdownTimeout = 5 * time.Minute
+	// DefaultUploadWorkers is the bounded pool that uploads staged files.
+	DefaultUploadWorkers = 4
 	// FoldersPrefix is the reserved namespace that records empty directories.
 	FoldersPrefix = ".tessera-folders/v1"
 	// TrashPrefix matches tessera delete / folder sync.
@@ -63,6 +66,13 @@ type Store interface {
 	Upload(ctx context.Context, path string, r io.Reader, size int64, mtime time.Time) (Object, error)
 	Reattach(ctx context.Context, obj Object, newPath string) (Object, error)
 	Trash(ctx context.Context, obj Object) error
+}
+
+// IndexCommitter is implemented by stores that update a shared local index
+// after a successful upload. The VFS serializes CommitIndex so concurrent
+// uploads never contend on the fail-fast index lock.
+type IndexCommitter interface {
+	CommitIndex(ctx context.Context, obj Object) error
 }
 
 // PaymentRequired reports a 402 / insufficient-balance / blocked-account error.

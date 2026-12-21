@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"os"
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,6 +26,7 @@ type Options struct {
 	Debounce          time.Duration
 	UploadTimeout     time.Duration
 	ShutdownTimeout   time.Duration
+	UploadWorkers     int
 	ReadOnly          bool
 	PersistCache      bool
 	Device            string
@@ -78,12 +81,16 @@ type FS struct {
 	pollWG  sync.WaitGroup
 	cancel  context.CancelFunc
 
-	flushMu     sync.Mutex
+	indexMu     sync.Mutex
+	pathMus     sync.Map
 	flushCh     chan string
 	flushStop   chan struct{}
 	flushWG     sync.WaitGroup
 	flushing    int
 	flushQueued map[string]struct{}
+	progress    atomic.Uint64
+	uploadCtx   context.Context
+	uploadStop  context.CancelFunc
 }
 
 // New builds an FS, loads the remote listing, and starts event polling.
@@ -105,6 +112,9 @@ func New(store Store, opts Options) (*FS, error) {
 	}
 	if opts.ShutdownTimeout <= 0 {
 		opts.ShutdownTimeout = DefaultShutdownTimeout
+	}
+	if opts.UploadWorkers <= 0 {
+		opts.UploadWorkers = DefaultUploadWorkers
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -140,12 +150,18 @@ func New(store Store, opts Options) (*FS, error) {
 	if err := fs.reload(context.Background()); err != nil {
 		return nil, err
 	}
+	uctx, ustop := context.WithCancel(context.Background())
+	fs.uploadCtx = uctx
+	fs.uploadStop = ustop
 	ctx, cancel := context.WithCancel(context.Background())
 	fs.cancel = cancel
 	fs.pollWG.Add(1)
 	go fs.pollLoop(ctx)
-	fs.flushWG.Add(1)
-	go fs.flushWorker()
+	for i := 0; i < opts.UploadWorkers; i++ {
+		fs.flushWG.Add(1)
+		go fs.flushWorker()
+	}
+	fs.recoverStaging()
 	return fs, nil
 }
 
@@ -526,7 +542,7 @@ func (fs *FS) Remove(p string) error {
 		delete(fs.nodes, p)
 		fs.mu.Unlock()
 		if staging != "" {
-			_ = os.Remove(staging)
+			fs.removeStaging(staging)
 		}
 		if obj.ID != "" {
 			if err := fs.store.Trash(context.Background(), obj); err != nil {
@@ -618,6 +634,9 @@ func (fs *FS) Rename(oldp, newp string) error {
 		fs.nodes[newp] = moved
 		fs.ensureParentsLocked(newp)
 		fs.mu.Unlock()
+		if staging != "" {
+			_ = fs.writeStagingMeta(newp, staging, obj.ID, obj.SHA256)
+		}
 		if obj.ID != "" {
 			updated, err := fs.store.Reattach(context.Background(), obj, fs.remotePath(newp))
 			if err != nil {
@@ -721,6 +740,85 @@ func (fs *FS) stagingPath(p string) string {
 	return fs.opts.StagingDir + "/" + hex.EncodeToString(sum[:16])
 }
 
+func stagingMetaPath(staging string) string {
+	return staging + ".json"
+}
+
+type stagingMeta struct {
+	Path    string `json:"path"`
+	BaseID  string `json:"base_id,omitempty"`
+	BaseSHA string `json:"base_sha,omitempty"`
+}
+
+func (fs *FS) writeStagingMeta(p, staging, baseID, baseSHA string) error {
+	data, err := json.Marshal(stagingMeta{Path: p, BaseID: baseID, BaseSHA: baseSHA})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(stagingMetaPath(staging), data, 0600)
+}
+
+func (fs *FS) removeStaging(staging string) {
+	_ = os.Remove(staging)
+	_ = os.Remove(stagingMetaPath(staging))
+}
+
+func (fs *FS) lockPath(p string) func() {
+	v, _ := fs.pathMus.LoadOrStore(p, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (fs *FS) recoverStaging() {
+	ents, err := os.ReadDir(fs.opts.StagingDir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		metaPath := fs.opts.StagingDir + "/" + e.Name()
+		raw, err := os.ReadFile(metaPath)
+		if err != nil {
+			continue
+		}
+		var meta stagingMeta
+		if json.Unmarshal(raw, &meta) != nil || meta.Path == "" {
+			continue
+		}
+		staging := strings.TrimSuffix(metaPath, ".json")
+		if _, err := os.Stat(staging); err != nil {
+			_ = os.Remove(metaPath)
+			continue
+		}
+		p, err := CleanPath(meta.Path)
+		if err != nil || p == "" {
+			continue
+		}
+		info, statErr := os.Stat(staging)
+		fs.mu.Lock()
+		n, ok := fs.nodes[p]
+		if !ok {
+			n = &node{path: p, mtime: fs.opts.Now()}
+			fs.nodes[p] = n
+			fs.ensureParentsLocked(p)
+		}
+		n.staging = staging
+		if statErr == nil {
+			n.size = info.Size()
+			n.mtime = info.ModTime()
+		}
+		if _, pending := fs.pending[p]; !pending {
+			fs.pending[p] = &pendingWrite{path: p, baseID: meta.BaseID, baseSHA: meta.BaseSHA}
+		}
+		fs.mu.Unlock()
+		fs.logf("Recovered unsynced file %s from staging.", p)
+		fs.enqueueFlush(p)
+	}
+}
+
 // PendingCount is the number of staged paths waiting to upload.
 func (fs *FS) PendingCount() int {
 	fs.mu.Lock()
@@ -748,7 +846,12 @@ func (fs *FS) Close() error {
 	}
 	fs.pollWG.Wait()
 
-	deadline := time.Now().Add(fs.opts.ShutdownTimeout)
+	timeout := fs.opts.ShutdownTimeout
+	if timeout <= 0 {
+		timeout = DefaultShutdownTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	lastProgress := fs.progress.Load()
 	var first error
 	notified := false
 	for {
@@ -756,19 +859,31 @@ func (fs *FS) Close() error {
 		if fs.PendingCount() == 0 && fs.flushIdle() {
 			break
 		}
-		if !notified && fs.PendingCount() > 0 {
+		if !notified && (fs.PendingCount() > 0 || !fs.flushIdle()) {
 			fs.logf("Finishing uploads…")
 			notified = true
 		}
+		if cur := fs.progress.Load(); cur > lastProgress {
+			lastProgress = cur
+			deadline = time.Now().Add(timeout)
+		}
 		if time.Now().After(deadline) {
 			if first == nil {
+				left := fs.PendingCount()
+				if left == 0 {
+					left = fs.stagedFileCount()
+				}
 				first = errStringClose("some saved files could not be uploaded before shutdown")
+				fs.logf("%d file(s) remain unsynced in staging.", left)
 			}
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	if first != nil && fs.uploadStop != nil {
+		fs.uploadStop()
+	}
 	close(fs.flushStop)
 	fs.flushWG.Wait()
 
@@ -779,6 +894,49 @@ func (fs *FS) Close() error {
 		_ = os.RemoveAll(fs.opts.StagingDir)
 	}
 	return first
+}
+
+func (fs *FS) stagedFileCount() int {
+	ents, err := os.ReadDir(fs.opts.StagingDir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range ents {
+		if e.IsDir() || strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// StagedCount reports how many staged payload files are still waiting to upload.
+func (fs *FS) StagedCount() int {
+	return fs.stagedFileCount()
+}
+
+// abandon stops background work without draining staged uploads. Tests use
+// this to simulate a crash that leaves files in staging/.
+func (fs *FS) abandon() {
+	fs.mu.Lock()
+	if fs.closed {
+		fs.mu.Unlock()
+		return
+	}
+	fs.closed = true
+	for _, pw := range fs.pending {
+		if pw.timer != nil {
+			pw.timer.Stop()
+		}
+	}
+	fs.mu.Unlock()
+	if fs.cancel != nil {
+		fs.cancel()
+	}
+	fs.pollWG.Wait()
+	close(fs.flushStop)
+	fs.flushWG.Wait()
 }
 
 type errStringClose string
@@ -875,13 +1033,18 @@ func (fs *FS) runFlush(p string) {
 		}
 	}()
 
+	unlock := fs.lockPath(p)
+	defer unlock()
+
 	var err error
 	backoff := 50 * time.Millisecond
 	for attempt := 0; attempt < 8; attempt++ {
-		fs.flushMu.Lock()
 		err = fs.flush(p)
-		fs.flushMu.Unlock()
 		if err == nil {
+			fs.progress.Add(1)
+			return
+		}
+		if fs.uploadCtx != nil && fs.uploadCtx.Err() != nil {
 			return
 		}
 		if !retryableFlushErr(err) {
@@ -955,11 +1118,16 @@ func (fs *FS) flush(p string) error {
 		}
 		delete(fs.pending, p)
 		fs.mu.Unlock()
-		_ = os.Remove(staging)
+		fs.removeStaging(staging)
+		fs.progress.Add(1)
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), fs.opts.UploadTimeout)
+	parent := context.Background()
+	if fs.uploadCtx != nil {
+		parent = fs.uploadCtx
+	}
+	ctx, cancel := context.WithTimeout(parent, fs.opts.UploadTimeout)
 	defer cancel()
 
 	dest := p
@@ -982,9 +1150,32 @@ func (fs *FS) flush(p string) error {
 		fs.mu.Unlock()
 		return fs.noteWriteErr(err)
 	}
+	if committer, ok := fs.store.(IndexCommitter); ok {
+		fs.indexMu.Lock()
+		commitErr := committer.CommitIndex(ctx, obj)
+		fs.indexMu.Unlock()
+		if commitErr != nil {
+			fs.mu.Lock()
+			if pw, ok := fs.pending[p]; ok {
+				pw.flushing = false
+			}
+			fs.mu.Unlock()
+			return fs.noteWriteErr(commitErr)
+		}
+	}
+
+	rewritten := false
+	if latest, readErr := os.ReadFile(staging); readErr == nil && hashBytes(latest) != sum {
+		rewritten = true
+	}
+
 	fs.mu.Lock()
 	if dest == p {
 		fs.nodes[p] = &node{path: p, obj: obj, size: obj.Size, mtime: obj.ModTime}
+		if rewritten {
+			fs.nodes[p].staging = staging
+			fs.nodes[p].size = int64(len(data))
+		}
 	} else {
 		fs.nodes[dest] = &node{path: dest, obj: obj, size: obj.Size, mtime: obj.ModTime}
 		fs.ensureParentsLocked(dest)
@@ -993,9 +1184,21 @@ func (fs *FS) flush(p string) error {
 			fs.nodes[p] = &node{path: p, obj: live, size: live.Size, mtime: live.ModTime}
 		}
 	}
+	if rewritten {
+		if pw, ok := fs.pending[p]; ok {
+			pw.flushing = false
+			pw.baseID = obj.ID
+			pw.baseSHA = obj.SHA256
+		} else {
+			fs.pending[p] = &pendingWrite{path: p, baseID: obj.ID, baseSHA: obj.SHA256}
+		}
+		fs.mu.Unlock()
+		_ = fs.writeStagingMeta(p, staging, obj.ID, obj.SHA256)
+		return nil
+	}
 	delete(fs.pending, p)
 	fs.mu.Unlock()
-	_ = os.Remove(staging)
+	fs.removeStaging(staging)
 	if baseID != "" {
 		fs.cache.Invalidate(baseID)
 	}
@@ -1060,8 +1263,8 @@ func (fs *FS) FlushNow(p string) error {
 		pw.timer.Stop()
 	}
 	fs.mu.Unlock()
-	fs.flushMu.Lock()
-	defer fs.flushMu.Unlock()
+	unlock := fs.lockPath(p)
+	defer unlock()
 	return fs.flush(p)
 }
 

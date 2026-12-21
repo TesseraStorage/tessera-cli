@@ -19,6 +19,7 @@ type MountRecord struct {
 	PID        int       `json:"pid"`
 	ReadOnly   bool      `json:"read_only,omitempty"`
 	CacheDir   string    `json:"cache_dir,omitempty"`
+	StagingDir string    `json:"staging_dir,omitempty"`
 	StartedAt  time.Time `json:"started_at"`
 }
 
