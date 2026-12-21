@@ -179,7 +179,7 @@ func cmdUsage(args []string) {
 	}
 	defer cleanup()
 	rt := NewRemote(sdk)
-	idx, err := rebuildIndex(ctx, rt, cfg.AppID)
+	idx, err := refreshIndex(ctx, rt, cfg)
 	if err != nil {
 		fatal("usage: %v", err)
 	}

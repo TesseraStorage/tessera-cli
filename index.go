@@ -10,6 +10,9 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"go.sia.tech/core/types"
+	"go.sia.tech/indexd/slabs"
 )
 
 // IndexEntry is one live object in the local index.
@@ -38,6 +41,11 @@ type Index struct {
 	BuiltAt   time.Time              `json:"built_at"`
 	AccountID string                 `json:"account_id"`
 	Paths     map[string]*IndexEntry `json:"paths"`
+	// EventCursor is the high-water mark of the object-event log already
+	// reflected in this index. It lets refreshIndex apply only events that
+	// happened since the last complete scan instead of re-reading the whole
+	// history on every command.
+	EventCursor *Cursor `json:"event_cursor,omitempty"`
 
 	// byHashCache is a derived lookup rebuilt on first use; it is never
 	// serialised.
@@ -195,17 +203,92 @@ func (i *Index) remove(path string) {
 	i.byHashCache = nil
 }
 
+// removeObjectID drops every path currently pointing at one object. A moved
+// object keeps its object id but changes logical path, so the old path must
+// disappear when the move event is applied.
+func (i *Index) removeObjectID(id string) bool {
+	removed := false
+	for p, e := range i.Paths {
+		if e != nil && e.ObjectID == id {
+			delete(i.Paths, p)
+			removed = true
+		}
+	}
+	if removed {
+		i.byHashCache = nil
+	}
+	return removed
+}
+
+func storedCursor(c slabs.Cursor) *Cursor {
+	out := &Cursor{After: c.After}
+	var zero types.Hash256
+	if c.Key != zero {
+		out.Key = c.Key.String()
+	}
+	return out
+}
+
+// resumeCursor turns a persisted cursor into the query position for an
+// incremental refresh. The server orders events by (updatedAt, key) with
+// second-precision timestamps, so an event written later in the same second
+// can sort before a cursor that already moved past that second. Re-reading the
+// previous second catches those late events; applying an already-applied event
+// again is harmless.
+func resumeCursor(c *Cursor) slabs.Cursor {
+	var start slabs.Cursor
+	c.applyTo(&start)
+	if !start.After.IsZero() {
+		start.After = start.After.Add(-time.Second)
+		start.Key = types.Hash256{}
+	}
+	return start
+}
+
+// applyIndexEvents applies incremental object events to an index. It returns
+// true when the caller must fall back to a full rebuild: the event stream
+// exposes only the latest state of each object, so a deletion event cannot
+// reveal an older version that should now be current at the same path.
+func applyIndexEvents(idx *Index, evs []syncEvent) bool {
+	for _, ev := range evs {
+		if ev.Deleted {
+			if idx.removeObjectID(ev.Key) {
+				return true
+			}
+			continue
+		}
+		if !ev.HasInfo {
+			continue
+		}
+		info := ev.Info
+		// An object has exactly one logical path. Reattaching it to a new path
+		// updates the same object id, so drop the path it used to be indexed
+		// under before recording the new one.
+		for p, e := range idx.Paths {
+			if e != nil && e.ObjectID == ev.Key && p != info.Path {
+				idx.remove(p)
+			}
+		}
+		if prev, dup := idx.Paths[info.Path]; dup && prev.Updated.After(info.Updated) {
+			continue
+		}
+		idx.put(info)
+	}
+	return false
+}
+
 // rebuildIndex reconstructs the index from the indexer's full event history.
 func rebuildIndex(ctx context.Context, rt *Remote, accountID string) (*Index, error) {
-	live, err := rt.LivePaths(ctx)
+	live, cursor, err := rt.LivePathsWithCursor(ctx)
 	if err != nil {
 		return nil, err
 	}
 	idx := &Index{
-		Schema:    indexSchema,
-		BuiltAt:   time.Now(),
-		AccountID: accountID,
-		Paths:     make(map[string]*IndexEntry, len(live)),
+		Schema:      indexSchema,
+		BuiltAt:     time.Now(),
+		AccountID:   accountID,
+		Paths:       make(map[string]*IndexEntry, len(live)),
+		EventCursor: storedCursor(cursor),
 	}
 	for _, info := range live {
 		idx.put(info)
@@ -230,11 +313,48 @@ func ensureIndex(ctx context.Context, rt *Remote, cfg *Config) (*Index, error) {
 	return idx, nil
 }
 
-// refreshIndex rebuilds the index from the network. Mutating commands call it
-// so they never act on a cache that predates a sync on this or another
-// machine. Cost is one pass over the object-event log.
+// refreshIndex brings the local index up to date. A legacy index without a
+// cursor, or one built for another account, is rebuilt once from the full
+// event log. After that only events newer than the persisted cursor are
+// fetched, which turns the usual case into one paginated request instead of a
+// walk over the account's entire object-event history.
 func refreshIndex(ctx context.Context, rt *Remote, cfg *Config) (*Index, error) {
-	return rebuildIndex(ctx, rt, cfg.AppID)
+	idx, err := loadIndex()
+	if err != nil {
+		return nil, err
+	}
+	if idx.AccountID != cfg.AppID || idx.EventCursor == nil {
+		return rebuildIndex(ctx, rt, cfg.AppID)
+	}
+
+	cursor := resumeCursor(idx.EventCursor)
+	for {
+		evs, err := rt.ObjectEvents(ctx, cursor, 100)
+		if err != nil {
+			return nil, fmt.Errorf("refresh index: %w", err)
+		}
+		if len(evs) == 0 {
+			break
+		}
+		if applyIndexEvents(idx, evs) {
+			return rebuildIndex(ctx, rt, cfg.AppID)
+		}
+		last := evs[len(evs)-1]
+		next := slabs.Cursor{After: last.UpdatedAt}
+		if err := next.Key.UnmarshalText([]byte(last.Key)); err != nil {
+			return nil, fmt.Errorf("refresh index: bad cursor key %q: %w", last.Key, err)
+		}
+		if sameCursor(cursor, next) {
+			break
+		}
+		cursor = next
+	}
+	idx.EventCursor = storedCursor(cursor)
+	idx.BuiltAt = time.Now()
+	if err := idx.save(); err != nil {
+		return nil, err
+	}
+	return idx, nil
 }
 
 // SortedPaths returns index entries ordered by path.
