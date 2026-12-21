@@ -17,8 +17,12 @@ jobs:
   # fork checkouts referenced by go.mod's replace directives (the committed
   # vendor/ tree is the source of truth; see TESTING.md).
   test:
-    name: test
-    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -27,6 +31,7 @@ jobs:
           go-version: "1.26"
 
       - name: Vendored forks carry no internal notes
+        if: runner.os == 'Linux'
         run: go run scripts/vendorclean/main.go -check
 
       - name: Vet
@@ -34,6 +39,10 @@ jobs:
 
       - name: Test
         run: go test -mod=vendor ./...
+
+      - name: Race detector
+        if: runner.os == 'Linux'
+        run: go test -mod=vendor -race ./...
 
   build:
     name: ${{ matrix.target }}
@@ -84,6 +93,8 @@ jobs:
           fi
 
       - name: Build
+        env:
+          CGO_ENABLED: "0"
         run: |
           GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
             go build -mod=vendor \

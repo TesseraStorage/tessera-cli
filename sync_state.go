@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -16,8 +15,13 @@ type SyncConfig struct {
 	ID           string `json:"id"`
 	LocalPath    string `json:"local_path"`
 	RemotePrefix string `json:"remote_prefix"`
-	// ConflictPolicy is "newest" (default) or "keep-both".
+	// ConflictPolicy is "keep-both" (default), "newest", "local", or "remote".
 	ConflictPolicy string `json:"conflict_policy,omitempty"`
+	// Mode is "two-way" (default), "backup", or "pull".
+	Mode string `json:"mode,omitempty"`
+	// DeleteRemote lets backup mode trash remote objects when a local file
+	// is deleted. Two-way mode always trashes; pull mode never does.
+	DeleteRemote bool `json:"delete_remote,omitempty"`
 	// Ignore holds extra ignore patterns on top of .tesseraignore.
 	Ignore []string `json:"ignore,omitempty"`
 	// CreatedAt / LastSync are informational.
@@ -376,7 +380,7 @@ func acquireLock(rootID string) (func(), error) {
 		if json.Unmarshal(data, &info) == nil {
 			if info.Host != machineName() || !processAlive(info.PID) {
 				// Another machine's state dir, or a dead process: reclaim.
-				_ = os.Remove(p)
+				_ = removeLockFile(p)
 			} else {
 				return nil, fmt.Errorf("another sync is running for this folder (pid %d since %s); wait for it or remove %s",
 					info.PID, info.Started.Format(time.RFC3339), p)
@@ -394,25 +398,11 @@ func acquireLock(rootID string) (func(), error) {
 	}
 	if _, err := f.Write(payload); err != nil {
 		f.Close()
-		os.Remove(p)
+		_ = removeLockFile(p)
 		return nil, err
 	}
 	f.Close()
-	return func() { os.Remove(p) }, nil
-}
-
-// processAlive reports whether a pid is alive. Signal 0 performs error
-// checking without delivering anything; on Windows a live handle is required,
-// so this remains a best-effort probe there.
-func processAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	return proc.Signal(syscall.Signal(0)) == nil
+	return func() { _ = removeLockFile(p) }, nil
 }
 
 // addRoot registers a new sync root on disk and returns its config.
@@ -436,7 +426,8 @@ func addRoot(localPath, remotePrefix string) (*SyncConfig, error) {
 		ID:             randomHex(8),
 		LocalPath:      abs,
 		RemotePrefix:   prefix,
-		ConflictPolicy: conflictNewest,
+		ConflictPolicy: defaultConflictPolicy,
+		Mode:           modeTwoWay,
 		CreatedAt:      time.Now(),
 	}
 	if err := saveSyncConfig(cfg); err != nil {

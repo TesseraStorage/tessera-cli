@@ -92,7 +92,7 @@ func TestCommandHelpCoversFileCommands(t *testing.T) {
 			t.Errorf("no --help text for %s", c)
 		}
 	}
-	for _, c := range []string{"share", "fetch", "sync", "folder"} {
+	for _, c := range []string{"share", "fetch"} {
 		if commandHelp[c] != "" {
 			t.Errorf("%s is not available yet and must have no --help text", c)
 		}

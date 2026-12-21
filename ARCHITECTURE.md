@@ -133,13 +133,15 @@ interface is narrow enough to swap later.
 
 ## 6. Conflict handling
 
-Default policy is **newest wins**, because for a personal folder the least
-surprising outcome is "the copy I edited last". For users who cannot afford to
-lose a version, `--policy keep-both` preserves the loser as:
+Default policy is **keep-both**, so a concurrent edit never silently
+overwrites a user's file. The other copy is preserved as:
 
 ```
-report (conflicted copy, WINDOWS-PC 2026-09-25-143005).pdf
+report (conflict WINDOWS-PC 2026-09-25).pdf
 ```
+
+`--policy newest|local|remote` is still available when a folder should pick
+one side.
 
 Details that make this work:
 
@@ -168,7 +170,7 @@ Details that make this work:
 
 | command | mechanism |
 |---|---|
-| `trash` | re-attaches the object under `.tessera-trash/<sha8>/<path>`; kept until `trash rm` / `trash empty` (no automatic expiry: `expireTrash` only ran from folder sync, which is retired). The trash list is local to each machine (`~/.tessera/trash.json`) |
+| `trash` | re-attaches the object under `.tessera-trash/<sha8>/<path>`; kept until `trash rm` / `trash empty`. Folder sync uses the same trash for propagated deletes. The trash list is local to each machine (`~/.tessera/trash.json`) |
 | `versions` | re-attaches the superseded object under `.tessera-versions/<path>/<stamp>-<sha8>` |
 | `audit` | reads the slab redundancy recorded at upload (not live host health); `--verify` streams each object into SHA-256 without writing it and compares it with the stored hash |
 | `usage` | sums logical bytes and reports the ≈3× network footprint from 10+20 coding |

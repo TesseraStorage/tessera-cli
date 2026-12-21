@@ -246,14 +246,14 @@ func TestPlanReconcileTable(t *testing.T) {
 		e.state.Entries["a.txt"] = &EntryState{BaseSHA256: "base", ObjectID: "obj1", ModTime: older}
 		e.state.Remote["a.txt"] = &RemoteEntry{ObjectID: "obj2", SHA256: "remotehash", ModTime: older, Machine: "WINDOWS-PC"}
 		ops := e.Plan()
-		if !hasOp(ops, OpConflictRemote, "a.txt") {
+		if !hasOp(ops, OpConflictLocal, "a.txt") {
 			t.Errorf("want a conflict copy of the remote side, got %s", describeOps(ops))
 		}
 		if !hasOp(ops, OpUpload, "a.txt") {
 			t.Errorf("want the local side uploaded, got %s", describeOps(ops))
 		}
 		for _, op := range ops {
-			if op.Kind == OpConflictRemote && op.Extra == "" {
+			if op.Kind == OpConflictLocal && op.Extra == "" {
 				t.Error("conflict op must record where the copy was kept")
 			}
 		}
@@ -937,7 +937,7 @@ func TestConflictMarkerSurvivesApply(t *testing.T) {
 	ops := e.Plan()
 	var conflictPath string
 	for _, op := range ops {
-		if op.Kind == OpConflictRemote {
+		if op.Kind == OpConflictRemote || op.Kind == OpConflictLocal {
 			conflictPath = op.Extra
 		}
 	}

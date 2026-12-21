@@ -284,8 +284,12 @@ func TestSlowRefreshFallsBackToCachedVersion(t *testing.T) {
 	withVersion(t, "v1.0.0")
 	seedUpdateCache(t, home, "v1.1.0", time.Now().Add(-updateCheckTTL-time.Minute))
 	release := make(chan struct{})
-	defer close(release)
-	fetchLatestTag = func(string) (string, error) { <-release; return "v1.5.0", nil }
+	done := make(chan struct{})
+	fetchLatestTag = func(string) (string, error) {
+		<-release
+		close(done)
+		return "v1.5.0", nil
+	}
 	start := time.Now()
 	out := captureStderrNotice(t, func() { startBackgroundNotices("list", nil).print() })
 	if !strings.Contains(out, "New version v1.1.0 available") {
@@ -293,6 +297,12 @@ func TestSlowRefreshFallsBackToCachedVersion(t *testing.T) {
 	}
 	if waited := time.Since(start); waited > updateNoticeWait+time.Second {
 		t.Fatalf("waited %s for the refresh", waited)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background refresh did not finish")
 	}
 }
 

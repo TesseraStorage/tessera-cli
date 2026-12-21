@@ -68,12 +68,18 @@ Usage:
   EXE sync add <folder> --as <remote-prefix>
         Register a folder and start tracking it.
         Example: EXE sync add ~/Documents --as tessera/macos/Documents
+        --mode two-way|backup|pull   Default: two-way
+        --policy keep-both|newest|local|remote
+                                   Default: keep-both
+        --delete-remote            In backup mode, also trash the remote
+                                   copy when a local file is deleted
 
   EXE sync                    Reconcile every registered folder once
   EXE sync --dry-run          Show what would change, without changing it
   EXE sync --root <id>        Reconcile one folder
   EXE sync --json             Machine-readable summary
   EXE sync --policy keep-both Keep both copies when a file changed twice
+  EXE sync --mode two-way|backup|pull
   EXE sync --adopt local|remote
                              First-run policy when both sides already have files
 
@@ -85,9 +91,18 @@ Usage:
   EXE sync conflicts          List conflict copies
   EXE sync remove <id>        Stop tracking a folder
 
-Files are identified by content hash, so renames are cheap and deletes
-propagate. When both sides change, the newest copy wins by default; pass
---policy keep-both (or set it per folder) to keep a conflict copy instead.
+Files are identified by content hash, so renames are cheap. A local delete
+moves the remote copy to the trash; a remote delete moves the local file to
+the trash. When both sides change, both copies are kept by default
+(--policy keep-both). Pass --policy newest, local, or remote to choose a
+different rule.
+
+Modes:
+  two-way   Changes travel both ways (default)
+  backup    Local changes upload to Tessera. Local deletes leave the remote
+            copy in place unless --delete-remote is set
+  pull      Tessera changes download to this folder. Local edits are not
+            uploaded and remote files are not deleted
 `, "EXE", exe))
 }
 
@@ -109,9 +124,21 @@ func syncAdd(args []string) {
 		fatal("%v", err)
 	}
 	if p, ok := flagValue(args, "--policy"); ok {
+		if !validConflictPolicy(p) {
+			fatal("--policy must be one of: keep-both, newest, local, remote")
+		}
 		cfg.ConflictPolicy = p
-		_ = saveSyncConfig(cfg)
 	}
+	if m, ok := flagValue(args, "--mode"); ok {
+		if !validSyncMode(m) {
+			fatal("--mode must be one of: two-way, backup, pull")
+		}
+		cfg.Mode = m
+	}
+	if hasFlag(args, "--delete-remote") {
+		cfg.DeleteRemote = true
+	}
+	_ = saveSyncConfig(cfg)
 	if hasFlag(args, "--json") {
 		emitJSON(cfg)
 		return
@@ -309,8 +336,18 @@ func syncRun(args []string) {
 		Adopt:   adoptFlag(args),
 	}
 	if p, ok := flagValue(args, "--policy"); ok {
+		if !validConflictPolicy(p) {
+			fatal("--policy must be one of: keep-both, newest, local, remote")
+		}
 		opts.ConflictMode = p
 	}
+	if m, ok := flagValue(args, "--mode"); ok {
+		if !validSyncMode(m) {
+			fatal("--mode must be one of: two-way, backup, pull")
+		}
+		opts.Mode = m
+	}
+	opts.DeleteRemote = hasFlag(args, "--delete-remote")
 
 	if purged := expireTrash(ctx, rt); purged > 0 {
 		fmt.Printf("Purged %d expired trash item(s).\n", purged)
@@ -354,6 +391,9 @@ func syncRun(args []string) {
 		results = append(results, res)
 		if len(res.Errors) > 0 {
 			failed = true
+		}
+		if res.UploadsPaused {
+			fmt.Println(res.PauseReason)
 		}
 	}
 
@@ -466,8 +506,18 @@ func syncWatch(args []string) {
 		MaxRate: parseRate(args),
 	}
 	if p, ok := flagValue(args, "--policy"); ok {
+		if !validConflictPolicy(p) {
+			fatal("--policy must be one of: keep-both, newest, local, remote")
+		}
 		opts.ConflictMode = p
 	}
+	if m, ok := flagValue(args, "--mode"); ok {
+		if !validSyncMode(m) {
+			fatal("--mode must be one of: two-way, backup, pull")
+		}
+		opts.Mode = m
+	}
+	opts.DeleteRemote = hasFlag(args, "--delete-remote")
 
 	fmt.Printf("Tessera watch — %d folder(s), every %s. Press Ctrl-C to stop.\n", len(roots), interval)
 
@@ -479,8 +529,10 @@ func syncWatch(args []string) {
 	defer cleanup()
 	rt := NewRemote(sdk)
 
-	tick := time.NewTicker(interval)
+	wait := interval
+	tick := time.NewTicker(wait)
 	defer tick.Stop()
+	balanceFailures := 0
 
 	engines := make(map[string]*SyncEngine, len(roots))
 	for i := range roots {
@@ -518,6 +570,24 @@ func syncWatch(args []string) {
 					time.Now().Format("15:04:05"), filepath.Base(r.LocalPath),
 					res.Uploaded, res.Downloaded, res.Deleted, res.Conflicts, res.Elapsed)
 			}
+		}
+		paused := false
+		for _, r := range roots {
+			if eng, ok := engines[r.ID]; ok && eng.uploadsPaused {
+				paused = true
+				break
+			}
+		}
+		if paused {
+			balanceFailures++
+			wait = uploadBackoff(interval, balanceFailures)
+			tick.Reset(wait)
+			fmt.Printf("[%s] uploads paused until the balance recovers; next try in %s\n",
+				time.Now().Format("15:04:05"), wait)
+		} else if balanceFailures > 0 {
+			balanceFailures = 0
+			wait = interval
+			tick.Reset(wait)
 		}
 		if opts.Verbose && !changedAny {
 			fmt.Printf("[%s] in sync (%.2fs)\n", time.Now().Format("15:04:05"), time.Since(start).Seconds())

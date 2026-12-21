@@ -117,14 +117,14 @@ func TestNormalizeRemotePrefix(t *testing.T) {
 func TestConflictName(t *testing.T) {
 	at := time.Date(2026, 9, 25, 14, 30, 5, 0, time.UTC)
 	got := conflictName("notes/report.pdf", "WINDOWS-PC", at)
-	want := "notes/report (conflicted copy, WINDOWS-PC 2026-09-25-143005).pdf"
+	want := "notes/report (conflict WINDOWS-PC 2026-09-25).pdf"
 	if got != want {
 		t.Errorf("conflictName = %q, want %q", got, want)
 	}
 
 	// A file with no extension keeps its name and gains a suffix.
 	got = conflictName("Makefile", "", at)
-	want = "Makefile (conflicted copy, other 2026-09-25-143005)"
+	want = "Makefile (conflict device 2026-09-25)"
 	if got != want {
 		t.Errorf("conflictName = %q, want %q", got, want)
 	}

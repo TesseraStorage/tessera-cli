@@ -166,6 +166,10 @@ func main() {
 		cmdIndex(args)
 	case "config":
 		cmdConfig(args)
+	case "sync":
+		cmdSync(args)
+	case "folder":
+		cmdFolder(args)
 	case "service":
 		cmdService(args)
 	case "uninstall":
@@ -377,8 +381,10 @@ avoided first; hosts without a hint are chosen by measured throughput. Off uses
 the SDK's stock host choice. TESSERA_HOST_HINTS=on|off overrides the saved
 setting for one command.
 
---version-retention and --default-jobs are accepted for compatibility; they
-only affect folder sync, which is not available yet.
+--version-retention sets how many previous copies folder sync keeps
+(default 1; 0 restores the default; a negative value is stored as 0 by
+the flag parser). --default-jobs sets parallel transfers for folder sync
+(1 to 64).
 `,
 	"trash": `Usage: {exe} trash list|restore <path>|rm <path>|empty [--yes]
 
@@ -464,6 +470,9 @@ More:
   {exe} version                 Print this build's version
   {exe} update [--check]        Install the latest release (SHA256SUMS-verified;
                              --check only reports)
+  {exe} sync                    Keep registered folders in step with Tessera
+  {exe} folder                  A normal folder that stays in sync
+  {exe} service                 Background watcher for folder sync
   {exe} uninstall               Remove this binary and (optionally) local state
   {exe} secrets done           Delete the plaintext signup-secrets file after you saved the phrase
   {exe} phrase show             Reveal the phrase, if you saved an encrypted copy at an

@@ -37,7 +37,7 @@ func TestUpdateIndexConcurrentDoesNotDropWrites(t *testing.T) {
 			// a slow CI runner before every writer got a turn. Wait long
 			// enough for twenty serialized writes, and still fail if a live
 			// lock is never released.
-			deadline := time.Now().Add(10 * time.Second)
+			deadline := time.Now().Add(30 * time.Second)
 			var err error
 			for {
 				err = updateIndex(func(idx *Index) error {

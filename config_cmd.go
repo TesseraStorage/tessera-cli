@@ -520,16 +520,19 @@ func cmdService(args []string) {
 
 func serviceUsage() {
 	exe := filepath.Base(os.Args[0])
-	fmt.Printf(`Service — the background sync watcher is not available yet. These commands
-inspect or remove a watcher installed by an older version.
+	fmt.Printf(`Service — keep registered folders in sync in the background.
 
 Usage:
-  %s service status            Show what is installed and where
-  %s service stop [--yes]      Stop the watcher
-  %s service uninstall [--yes] Stop and remove the watcher
+  %s service install [--yes]    Install and start the watcher
+  %s service print              Show the service definition without installing
+  %s service status             Show what is installed and whether it is running
+  %s service start [--yes]      Start the watcher
+  %s service stop [--yes]       Stop the watcher
+  %s service restart [--yes]    Stop, then start the watcher
+  %s service uninstall [--yes]  Stop and remove the watcher
 
-Without --yes nothing is changed: you get the exact commands to run.
-`, exe, exe, exe)
+Without --yes nothing is started: you get a prompt, or the exact command to run.
+`, exe, exe, exe, exe, exe, exe, exe)
 }
 
 // servicePrint shows the definitions and the install plan without writing
@@ -795,6 +798,6 @@ func serviceStatus() {
 	if installed {
 		fmt.Println("Remove:    tessera service uninstall --yes")
 	} else {
-		fmt.Println("No watcher installed. The background sync watcher is not available yet.")
+		fmt.Println("No watcher installed. Install it with: tessera service install --yes")
 	}
 }

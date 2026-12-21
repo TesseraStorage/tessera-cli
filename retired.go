@@ -12,22 +12,13 @@ import (
 // answer instead of "Unknown command", and they exit non-zero. Their code is
 // kept in the tree but is not reachable from the command line.
 var notAvailableYetCommands = map[string]bool{
-	"sync":   true,
-	"folder": true,
-	"share":  true,
-	"fetch":  true,
+	"share": true,
+	"fetch": true,
 }
 
-// serviceNotAvailableYet lists the service subcommands that would install or
-// run the sync watcher. stop, status and uninstall still work so a watcher
-// installed by an older version can be inspected and removed.
-var serviceNotAvailableYet = map[string]bool{
-	"install":  true,
-	"start":    true,
-	"restart":  true,
-	"print":    true,
-	"template": true,
-}
+// serviceNotAvailableYet lists service subcommands that are still disabled.
+// Folder sync is available again, so install, start and restart work.
+var serviceNotAvailableYet = map[string]bool{}
 
 func notAvailableYetMessage(cmd string) string {
 	exe := filepath.Base(os.Args[0])
