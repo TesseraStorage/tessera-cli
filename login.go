@@ -1175,7 +1175,7 @@ func cmdStatus(args ...string) {
 		fatal("%v", err)
 	}
 	defer cleanup()
-	idx, err := rebuildIndex(ctx, NewRemote(sdk), cfg.AppID)
+	idx, err := refreshIndex(ctx, NewRemote(sdk), cfg)
 	if err != nil {
 		fatal("index: %v", err)
 	}

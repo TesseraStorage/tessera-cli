@@ -71,24 +71,31 @@ func NewRemote(sdk *siastorage.SDK) *Remote { return &Remote{sdk: sdk} }
 // Events walks every object event, oldest first, calling fn for each. The SDK
 // preserves deletion events, which is what makes remote deletes visible.
 func (r *Remote) Events(ctx context.Context, fn func(siastorage.ObjectEvent) error) error {
-	var cursor slabs.Cursor
+	_, err := r.eventsFrom(ctx, slabs.Cursor{}, fn)
+	return err
+}
+
+// eventsFrom walks events newer than cursor and returns the cursor of the
+// last event read. Callers use the returned cursor to resume incrementally.
+func (r *Remote) eventsFrom(ctx context.Context, start slabs.Cursor, fn func(siastorage.ObjectEvent) error) (slabs.Cursor, error) {
+	cursor := start
 	for {
 		evs, err := r.sdk.ObjectEvents(ctx, cursor, 100)
 		if err != nil {
-			return fmt.Errorf("list objects: %w", err)
+			return cursor, fmt.Errorf("list objects: %w", err)
 		}
 		if len(evs) == 0 {
-			return nil
+			return cursor, nil
 		}
 		for _, ev := range evs {
 			if err := fn(ev); err != nil {
-				return err
+				return cursor, err
 			}
 		}
 		last := evs[len(evs)-1]
 		next := slabs.Cursor{Key: last.Key, After: last.UpdatedAt}
 		if sameCursor(cursor, next) {
-			return nil
+			return cursor, nil
 		}
 		cursor = next
 	}
@@ -132,12 +139,18 @@ func pathFromEvent(ev siastorage.ObjectEvent) (PathInfo, bool) {
 }
 
 // LivePaths materialises the current live object for every logical path. It is
-// used by the local index rebuild and by commands that need a point-in-time
-// snapshot. Deleted events are ignored; the most recently updated live event
-// wins a path.
+// used by commands that need a point-in-time snapshot. Deleted events are
+// ignored; the most recently updated live event wins a path.
 func (r *Remote) LivePaths(ctx context.Context) (map[string]PathInfo, error) {
+	live, _, err := r.LivePathsWithCursor(ctx)
+	return live, err
+}
+
+// LivePathsWithCursor is LivePaths plus the event cursor reached by the scan,
+// so a persisted index can resume incrementally from this point.
+func (r *Remote) LivePathsWithCursor(ctx context.Context) (map[string]PathInfo, slabs.Cursor, error) {
 	live := make(map[string]PathInfo)
-	err := r.Events(ctx, func(ev siastorage.ObjectEvent) error {
+	cursor, err := r.eventsFrom(ctx, slabs.Cursor{}, func(ev siastorage.ObjectEvent) error {
 		if ev.Deleted || ev.Object == nil {
 			return nil
 		}
@@ -154,9 +167,9 @@ func (r *Remote) LivePaths(ctx context.Context) (map[string]PathInfo, error) {
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, cursor, err
 	}
-	return live, nil
+	return live, cursor, nil
 }
 
 // LiveObjects returns every live object with a logical path, one entry per

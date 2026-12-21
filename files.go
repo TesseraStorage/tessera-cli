@@ -58,7 +58,7 @@ func cmdList(args []string) {
 	defer cleanup()
 
 	rt := NewRemote(sdk)
-	idx, err := rebuildIndex(ctx, rt, cfg.AppID)
+	idx, err := refreshIndex(ctx, rt, cfg)
 	if err != nil {
 		fatal("list: %v", err)
 	}
@@ -440,8 +440,10 @@ func uploadOne(ctx context.Context, rt *Remote, idx *Index, localPath, remotePat
 	return uploadOneWithWall(ctx, rt, idx, localPath, remotePath, time.Time{})
 }
 
-// uploadOneWithWall is uploadOne that also reports total wall time when the
-// caller passes a start time. The extra time is setup, not a funding wait.
+// uploadOneWithWall is uploadOne that also reports setup and transfer time
+// separately when the caller passes a start time. Setup is everything from
+// command start until the transfer begins (connect, index refresh, local
+// hashing); transfer is the storage upload itself.
 func uploadOneWithWall(ctx context.Context, rt *Remote, idx *Index, localPath, remotePath string, wallStart time.Time) error {
 	req, already, err := prepareUpload(ctx, rt, idx, localPath, remotePath)
 	if err != nil {
@@ -456,15 +458,13 @@ func uploadOneWithWall(ctx context.Context, rt *Remote, idx *Index, localPath, r
 	if err != nil {
 		return err
 	}
+	xfer := time.Since(start)
 	if err := recordUploaded(rt, idx, req, info, start); err != nil {
 		return err
 	}
 	if !wallStart.IsZero() {
-		wall := time.Since(wallStart).Seconds()
-		xfer := time.Since(start).Seconds()
-		if wall > xfer+0.5 {
-			fmt.Fprintf(uploadOut, "  wall %.1fs total\n", wall)
-		}
+		setup := start.Sub(wallStart).Seconds()
+		fmt.Fprintf(uploadOut, "  setup %.1fs, transfer %.1fs\n", setup, xfer.Seconds())
 	}
 	return nil
 }
@@ -561,6 +561,8 @@ func cmdDownload(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
 
+	wallStart := time.Now()
+
 	rt, idx, cleanup, err := connectForWrite(ctx, cfg)
 	if err != nil {
 		fatal("%v", err)
@@ -619,6 +621,7 @@ func cmdDownload(args []string) {
 		fatal("download: %v", explainTransferError(cfg, err, false))
 	}
 	elapsed := time.Since(start)
+	setup := start.Sub(wallStart)
 
 	if rng.Set {
 		got, err := hashFile(dest)
@@ -627,6 +630,7 @@ func cmdDownload(args []string) {
 		}
 		speed := float64(n) / elapsed.Seconds() / (1 << 20)
 		fmt.Printf("Downloaded %s (bytes %d-%d) in %.1fs (%.2f MiB/s)\n", formatBytes(uint64(n)), rng.Offset, rng.end()-1, elapsed.Seconds(), speed)
+		fmt.Printf("  setup %.1fs, transfer %.1fs\n", setup.Seconds(), elapsed.Seconds())
 		fmt.Printf("SHA-256 of range: %s (partial read; the whole-file hash is checked only on a full download)\n", got)
 		fmt.Printf("Saved as: %s\n", dest)
 		if rem := secretsFileHint(); rem != "" {
@@ -640,6 +644,7 @@ func cmdDownload(args []string) {
 	// downloadRangeHash), so a mismatch never reaches this point.
 	speed := float64(n) / elapsed.Seconds() / (1 << 20)
 	fmt.Printf("Downloaded %s in %.1fs (%.2f MiB/s)\n", formatBytes(uint64(n)), elapsed.Seconds(), speed)
+	fmt.Printf("  setup %.1fs, transfer %.1fs\n", setup.Seconds(), elapsed.Seconds())
 	if entry.SHA256 != "" {
 		fmt.Printf("SHA-256 verified: %s\n", entry.SHA256)
 	} else {
