@@ -2,6 +2,7 @@ package vfs
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -315,4 +316,253 @@ func TestReadOnlyRejectsWrites(t *testing.T) {
 	if err := fs.Mkdir("x"); err != ErrReadOnly {
 		t.Fatalf("mkdir: %v", err)
 	}
+}
+
+func TestTruncateToZeroAndNonZero(t *testing.T) {
+	store := NewMemStore()
+	store.Put("edit.txt", "hello world")
+	fs := testFS(t, store, Options{Debounce: time.Hour})
+
+	if err := fs.Truncate("edit.txt", 0); err != nil {
+		t.Fatal(err)
+	}
+	info, err := fs.Stat("edit.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size != 0 {
+		t.Fatalf("size after truncate 0 = %d", info.Size)
+	}
+
+	if err := fs.Truncate("edit.txt", 4); err != nil {
+		t.Fatal(err)
+	}
+	info, err = fs.Stat("edit.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size != 4 {
+		t.Fatalf("size after truncate 4 = %d", info.Size)
+	}
+	got, err := fs.ReadFile("edit.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("truncated content len = %d, want 4", len(got))
+	}
+}
+
+func TestHandleSyncKeepsHandleWritable(t *testing.T) {
+	store := NewMemStore()
+	fs := testFS(t, store, Options{Debounce: time.Hour})
+	h, err := fs.Open("redir.txt", os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Write([]byte("hi\n")); err != nil {
+		t.Fatalf("write after sync: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.FlushNow("redir.txt"); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := store.Content("redir.txt")
+	if !ok || got != "hi\n" {
+		t.Fatalf("content = %q ok=%v", got, ok)
+	}
+}
+
+func stagingFileCount(t *testing.T, dir string) int {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range ents {
+		if !e.IsDir() {
+			n++
+		}
+	}
+	return n
+}
+
+func TestCloseDrainsBurstWritesAndClearsStaging(t *testing.T) {
+	store := NewMemStore()
+	dir := t.TempDir()
+	staging := dir + "/staging"
+	fs, err := New(store, Options{
+		CacheDir:     dir + "/cache",
+		StagingDir:   staging,
+		Debounce:     time.Hour, // Close must drain; timers will not fire.
+		PollInterval: time.Hour,
+		Device:       "testhost",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 24
+	for i := 0; i < n; i++ {
+		name := "burst-" + itoa(i) + ".txt"
+		h, err := fs.Open(name, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Write([]byte("payload-" + itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stagingFileCount(t, staging) == 0 {
+		t.Fatal("expected staged files before Close")
+	}
+	if err := fs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if left := stagingFileCount(t, staging); left != 0 {
+		t.Fatalf("staging still has %d files after Close", left)
+	}
+	for i := 0; i < n; i++ {
+		name := "burst-" + itoa(i) + ".txt"
+		got, ok := store.Content(name)
+		want := "payload-" + itoa(i)
+		if !ok || got != want {
+			t.Fatalf("%s = %q ok=%v, want %q", name, got, ok, want)
+		}
+	}
+}
+
+// lockyStore fails Upload when another Upload is already in flight, matching
+// the fail-fast shared index lock used by production uploads.
+type lockyStore struct {
+	*MemStore
+	inFlight atomicInt
+	overlaps atomicInt
+}
+
+type atomicInt struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (a *atomicInt) add(d int) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.n += d
+	return a.n
+}
+
+func (a *atomicInt) load() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.n
+}
+
+func (s *lockyStore) Upload(ctx context.Context, p string, r io.Reader, size int64, mtime time.Time) (Object, error) {
+	if s.inFlight.add(1) > 1 {
+		s.overlaps.add(1)
+		s.inFlight.add(-1)
+		return Object{}, errString("cannot take index lock: already held")
+	}
+	defer s.inFlight.add(-1)
+	time.Sleep(8 * time.Millisecond)
+	return s.MemStore.Upload(ctx, p, r, size, mtime)
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
+
+func TestBurstWritesSerializeUploadsAgainstIndexLock(t *testing.T) {
+	store := &lockyStore{MemStore: NewMemStore()}
+	fs := testFS(t, store, Options{Debounce: 15 * time.Millisecond})
+
+	const n = 24
+	for i := 0; i < n; i++ {
+		name := "lock-" + itoa(i) + ".txt"
+		h, err := fs.Open(name, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Write([]byte("v" + itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		missing := 0
+		for i := 0; i < n; i++ {
+			if _, ok := store.Content("lock-" + itoa(i) + ".txt"); !ok {
+				missing++
+			}
+		}
+		if missing == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for i := 0; i < n; i++ {
+		name := "lock-" + itoa(i) + ".txt"
+		if _, ok := store.Content(name); !ok {
+			t.Fatalf("%s never uploaded (overlaps=%d)", name, store.overlaps.load())
+		}
+	}
+	if store.overlaps.load() != 0 {
+		t.Fatalf("uploads overlapped %d times; pending flushes must be serialized", store.overlaps.load())
+	}
+}
+
+type flakyStore struct {
+	*MemStore
+	mu    sync.Mutex
+	fails int
+}
+
+func (s *flakyStore) Upload(ctx context.Context, p string, r io.Reader, size int64, mtime time.Time) (Object, error) {
+	s.mu.Lock()
+	if s.fails > 0 {
+		s.fails--
+		s.mu.Unlock()
+		return Object{}, errString("temporary upload failure")
+	}
+	s.mu.Unlock()
+	return s.MemStore.Upload(ctx, p, r, size, mtime)
+}
+
+func TestFlushRetriesTransientUploadFailure(t *testing.T) {
+	store := &flakyStore{MemStore: NewMemStore(), fails: 2}
+	fs := testFS(t, store, Options{Debounce: 10 * time.Millisecond})
+	h, err := fs.Open("retry.txt", os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Write([]byte("eventually")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok := store.Content("retry.txt"); ok && got == "eventually" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("transient upload failure was not retried")
 }

@@ -17,6 +17,10 @@ const (
 	DefaultPollInterval = 5 * time.Second
 	// DefaultDebounce is how long rapid saves are coalesced before upload.
 	DefaultDebounce = 1500 * time.Millisecond
+	// DefaultUploadTimeout is the per-upload deadline for a staged write.
+	DefaultUploadTimeout = 60 * time.Second
+	// DefaultShutdownTimeout is how long Close waits for pending uploads.
+	DefaultShutdownTimeout = 60 * time.Second
 	// FoldersPrefix is the reserved namespace that records empty directories.
 	FoldersPrefix = ".tessera-folders/v1"
 	// TrashPrefix matches tessera delete / folder sync.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+	"time"
 
 	"github.com/TesseraStorage/tessera-cli/internal/vfs"
 	gofs "github.com/hanwen/go-fuse/v2/fs"
@@ -72,16 +73,30 @@ func (n *fuseNode) child(name string) *fuseNode {
 	return &fuseNode{vfs: n.vfs, path: p}
 }
 
-func (n *fuseNode) fillAttr(out *fuse.Attr, info vfs.Info) {
+func fillAttr(out *fuse.Attr, info vfs.Info) {
 	out.Size = uint64(info.Size)
 	out.Mode = uint32(info.Mode)
 	if info.Dir {
 		out.Mode |= syscall.S_IFDIR
+		out.Nlink = 2
 	} else {
 		out.Mode |= syscall.S_IFREG
+		out.Nlink = 1
 	}
-	out.Mtime = uint64(info.ModTime.Unix())
-	out.Mtimensec = uint32(info.ModTime.Nanosecond())
+	mtime := info.ModTime
+	if mtime.IsZero() {
+		mtime = time.Now()
+	}
+	sec := uint64(mtime.Unix())
+	nsec := uint32(mtime.Nanosecond())
+	out.Mtime = sec
+	out.Mtimensec = nsec
+	out.Atime = sec
+	out.Atimensec = nsec
+	out.Ctime = sec
+	out.Ctimensec = nsec
+	out.Uid = uint32(os.Getuid())
+	out.Gid = uint32(os.Getgid())
 }
 
 func (n *fuseNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*gofs.Inode, syscall.Errno) {
@@ -90,7 +105,7 @@ func (n *fuseNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut) 
 	if err != nil {
 		return nil, syscall.ENOENT
 	}
-	n.fillAttr(&out.Attr, info)
+	fillAttr(&out.Attr, info)
 	mode := uint32(syscall.S_IFREG)
 	if info.Dir {
 		mode = syscall.S_IFDIR
@@ -103,8 +118,42 @@ func (n *fuseNode) Getattr(ctx context.Context, f gofs.FileHandle, out *fuse.Att
 	if err != nil {
 		return syscall.ENOENT
 	}
-	n.fillAttr(&out.Attr, info)
+	fillAttr(&out.Attr, info)
 	return 0
+}
+
+func applySetattr(fs *vfs.FS, path string, h *vfs.Handle, in *fuse.SetAttrIn) syscall.Errno {
+	if sz, ok := in.GetSize(); ok {
+		var err error
+		if h != nil {
+			err = h.Truncate(int64(sz))
+			if err != nil {
+				err = fs.Truncate(path, int64(sz))
+			}
+		} else {
+			err = fs.Truncate(path, int64(sz))
+		}
+		if err != nil {
+			return fuseErrno(err)
+		}
+	}
+	if mt, ok := in.GetMTime(); ok {
+		if err := fs.SetMtime(path, mt); err != nil {
+			return fuseErrno(err)
+		}
+	}
+	return 0
+}
+
+func (n *fuseNode) Setattr(ctx context.Context, f gofs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	var h *vfs.Handle
+	if ff, ok := f.(*fuseFile); ok && ff != nil {
+		h = ff.h
+	}
+	if errno := applySetattr(n.vfs, n.path, h, in); errno != 0 {
+		return errno
+	}
+	return n.Getattr(ctx, f, out)
 }
 
 func (n *fuseNode) Readdir(ctx context.Context) (gofs.DirStream, syscall.Errno) {
@@ -129,7 +178,7 @@ func (n *fuseNode) Mkdir(ctx context.Context, name string, mode uint32, out *fus
 		return nil, fuseErrno(err)
 	}
 	info, _ := n.vfs.Stat(child.path)
-	n.fillAttr(&out.Attr, info)
+	fillAttr(&out.Attr, info)
 	return n.NewInode(ctx, child, gofs.StableAttr{Mode: syscall.S_IFDIR}), 0
 }
 
@@ -140,9 +189,9 @@ func (n *fuseNode) Create(ctx context.Context, name string, flags uint32, mode u
 		return nil, nil, 0, fuseErrno(err)
 	}
 	info, _ := n.vfs.Stat(child.path)
-	n.fillAttr(&out.Attr, info)
+	fillAttr(&out.Attr, info)
 	inode := n.NewInode(ctx, child, gofs.StableAttr{Mode: syscall.S_IFREG})
-	return inode, &fuseFile{h: h}, 0, 0
+	return inode, &fuseFile{h: h, path: child.path, vfs: n.vfs}, 0, 0
 }
 
 func (n *fuseNode) Unlink(ctx context.Context, name string) syscall.Errno {
@@ -166,11 +215,13 @@ func (n *fuseNode) Open(ctx context.Context, flags uint32) (gofs.FileHandle, uin
 	if err != nil {
 		return nil, 0, fuseErrno(err)
 	}
-	return &fuseFile{h: h}, 0, 0
+	return &fuseFile{h: h, path: n.path, vfs: n.vfs}, 0, 0
 }
 
 type fuseFile struct {
-	h *vfs.Handle
+	h    *vfs.Handle
+	path string
+	vfs  *vfs.FS
 }
 
 func (f *fuseFile) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
@@ -190,7 +241,16 @@ func (f *fuseFile) Write(ctx context.Context, data []byte, off int64) (uint32, s
 }
 
 func (f *fuseFile) Flush(ctx context.Context) syscall.Errno {
-	if err := f.h.Close(); err != nil {
+	// Linux FUSE sends FLUSH on every close(fd), including dup'd descriptors
+	// that still share this open file. Sync only; Release closes the handle.
+	if err := f.h.Sync(); err != nil {
+		return fuseErrno(err)
+	}
+	return 0
+}
+
+func (f *fuseFile) Fsync(ctx context.Context, flags uint32) syscall.Errno {
+	if err := f.h.Sync(); err != nil {
 		return fuseErrno(err)
 	}
 	return 0
@@ -206,9 +266,15 @@ func (f *fuseFile) Getattr(ctx context.Context, out *fuse.AttrOut) syscall.Errno
 	if err != nil {
 		return syscall.ENOENT
 	}
-	out.Size = uint64(info.Size)
-	out.Mode = syscall.S_IFREG | 0644
+	fillAttr(&out.Attr, info)
 	return 0
+}
+
+func (f *fuseFile) Setattr(ctx context.Context, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	if errno := applySetattr(f.vfs, f.path, f.h, in); errno != 0 {
+		return errno
+	}
+	return f.Getattr(ctx, out)
 }
 
 func fuseErrno(err error) syscall.Errno {

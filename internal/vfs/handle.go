@@ -287,6 +287,16 @@ func (h *Handle) touchSizeLocked() {
 	h.fs.mu.Unlock()
 }
 
+// Sync flushes staged bytes to disk without closing the handle.
+func (h *Handle) Sync() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.file == nil {
+		return nil
+	}
+	return h.file.Sync()
+}
+
 func (h *Handle) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

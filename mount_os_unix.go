@@ -35,18 +35,21 @@ func osUnmount(protocol, mountpoint string) error {
 
 func mountNFS(addr, mountpoint string) error {
 	port := nfsPort(addr)
-	opts := fmt.Sprintf("vers=3,tcp,port=%s,mountport=%s,nolocks,soft", port, port)
+	opts := nfsMountOptions(runtime.GOOS, port)
 	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" {
-		cmd = exec.Command("mount_nfs", "-o", opts+",locallocks,nfc", "127.0.0.1:/", mountpoint)
+		cmd = exec.Command("mount_nfs", "-o", opts, "127.0.0.1:/", mountpoint)
 	} else {
-		cmd = exec.Command("mount", "-t", "nfs", "-o", opts+",nfsvers=3,noacl", "127.0.0.1:/", mountpoint)
+		cmd = exec.Command("mount", "-t", "nfs", "-o", opts, "127.0.0.1:/", mountpoint)
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
 			msg = err.Error()
+		}
+		if hint := nfsMountPrivilegeHint(msg); hint != "" {
+			return fmt.Errorf("could not mount the Tessera NFS share: %s. %s", msg, hint)
 		}
 		return fmt.Errorf("could not mount the Tessera NFS share: %s", msg)
 	}
@@ -98,6 +101,9 @@ func daemonize(args []string) error {
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if err := waitForDaemonMount(args, cmd.Process.Pid); err != nil {
 		return err
 	}
 	fmt.Printf("Mount started in the background (pid %d).\n", cmd.Process.Pid)
