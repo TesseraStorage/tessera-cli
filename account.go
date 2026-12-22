@@ -264,21 +264,48 @@ func accountStanding(acct map[string]any) (code, sentence string, ok bool) {
 	return code, sentence, true
 }
 
-// printStandingIfNotGood fetches the account's current standing after a
-// successful upload/download/delete and prints the one sentence when it is
-// not "good" (Sonnet packet "standing-message", 2026-11-15). A successful
-// transfer stays quiet when standing is good; a fetch failure here is never
-// fatal -- the transfer already succeeded.
-func printStandingIfNotGood() {
-	acct, _, err := fetchAccountSummary()
-	if err != nil {
+// standingCheck is a GET /account standing lookup started while a transfer is
+// in flight. Running it concurrently keeps the post-transfer warning off the
+// critical path; its answer is at most one transfer-duration stale.
+type standingCheck struct {
+	done     chan struct{}
+	sentence string
+}
+
+// startStandingCheck starts the account standing lookup in the background. It
+// is best-effort: a missing credential or fetch failure leaves it silent and
+// never fails the transfer that already succeeded (Sonnet packet
+// "standing-message", 2026-11-15). Call printIfNotGood after a successful
+// upload/download/delete to wait for the result.
+func startStandingCheck() *standingCheck {
+	c := &standingCheck{done: make(chan struct{})}
+	go func() {
+		defer close(c.done)
+		acct, _, err := fetchAccountSummary()
+		if err != nil {
+			return
+		}
+		code, sentence, ok := accountStanding(acct)
+		if !ok || code == "good" {
+			return
+		}
+		c.sentence = sentence
+	}()
+	return c
+}
+
+// printIfNotGood waits for the background standing lookup and prints the one
+// sentence when standing is not "good". The lookup ran concurrently with the
+// transfer, so this only adds wall time when the fetch outlasts the transfer.
+// A successful transfer stays quiet when standing is good.
+func (c *standingCheck) printIfNotGood() {
+	if c == nil {
 		return
 	}
-	code, sentence, ok := accountStanding(acct)
-	if !ok || code == "good" {
-		return
+	<-c.done
+	if c.sentence != "" {
+		fmt.Println(c.sentence)
 	}
-	fmt.Println(sentence)
 }
 
 // dashIfEmpty renders missing/null fields as an em dash.
