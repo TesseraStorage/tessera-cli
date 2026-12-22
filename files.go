@@ -191,6 +191,13 @@ func cmdUploadPath(src string, args []string) {
 	}
 	defer cleanup()
 
+	// The standing lookup runs while the transfer is in flight, so it adds no
+	// wall time when the transfer outlasts it. --json skips the human warning.
+	var standing *standingCheck
+	if !asJSON {
+		standing = startStandingCheck()
+	}
+
 	if fi.IsDir() {
 		err := uploadDir(ctx, rt, idx, src, asFlag)
 		if asJSON {
@@ -206,7 +213,7 @@ func cmdUploadPath(src string, args []string) {
 		if rem := secretsFileHint(); rem != "" {
 			fmt.Fprintln(uploadOut, rem)
 		}
-		printStandingIfNotGood()
+		standing.printIfNotGood()
 		return
 	}
 
@@ -232,7 +239,7 @@ func cmdUploadPath(src string, args []string) {
 	if rem := secretsFileHint(); rem != "" {
 		fmt.Fprintln(uploadOut, rem)
 	}
-	printStandingIfNotGood()
+	standing.printIfNotGood()
 }
 
 // uploadOut receives upload's human progress lines: stdout normally, stderr
@@ -611,6 +618,7 @@ func cmdDownload(args []string) {
 		fmt.Printf("Downloading %s (%s)...\n", entry.Path, formatBytes(uint64(entry.Size)))
 	}
 
+	standing := startStandingCheck()
 	start := time.Now()
 	n, got, err := rt.downloadRangeHash(ctx, pathInfoFromIndex(entry), dest, 0644, rng)
 	if err != nil {
@@ -636,7 +644,7 @@ func cmdDownload(args []string) {
 		if rem := secretsFileHint(); rem != "" {
 			fmt.Println(rem)
 		}
-		printStandingIfNotGood()
+		standing.printIfNotGood()
 		return
 	}
 
@@ -654,7 +662,7 @@ func cmdDownload(args []string) {
 	if rem := secretsFileHint(); rem != "" {
 		fmt.Println(rem)
 	}
-	printStandingIfNotGood()
+	standing.printIfNotGood()
 }
 
 func cmdDelete(args []string) {
@@ -750,6 +758,7 @@ func cmdDelete(args []string) {
 		}
 	}
 
+	standing := startStandingCheck()
 	failed := 0
 	for _, entry := range targets {
 		var err error
@@ -785,7 +794,7 @@ func cmdDelete(args []string) {
 	if failed > 0 {
 		fatal("%d of %d file(s) could not be deleted (listed above)", failed, len(targets))
 	}
-	printStandingIfNotGood()
+	standing.printIfNotGood()
 }
 
 // filesUnder lists the user files (not trash or version copies) under a
