@@ -8,15 +8,16 @@ require (
 	github.com/hanwen/go-fuse/v2 v2.12.1
 	github.com/willscott/go-nfs v0.1.0
 	github.com/willscott/go-nfs-client v0.0.0-20261119163802-435f28074572
-	go.sia.tech/core v0.21.9
-	go.sia.tech/coreutils v0.25.4
+	go.sia.tech/core v0.22.2
+	go.sia.tech/coreutils v0.25.7
 	go.sia.tech/indexd v0.4.3-0.20260811102619-b064dc9575d1
 	go.sia.tech/siastorage v0.2.0
 	go.uber.org/zap v1.28.0
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.63.0
-	golang.org/x/term v0.48.0
-	golang.org/x/text v0.44.0
+	golang.org/x/crypto v0.61.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
+	golang.org/x/term v0.49.0
+	golang.org/x/text v0.45.0
 	rsc.io/qr v0.2.0
 )
 
@@ -31,33 +32,32 @@ require (
 // 77de842eedae015b623c1cf33cfee105d406c919. See TESTING.md.
 replace go.sia.tech/siastorage => ../siastorage
 
-replace go.sia.tech/indexd => github.com/TesseraStorage/tessera-indexd v0.8.1-0.20261210132456-55a246653df6
+replace go.sia.tech/indexd => github.com/TesseraStorage/tessera-indexd v0.8.1-0.20261224180155-bbfa8a4fb495
 
 require (
 	github.com/bytedance/gopkg v0.1.3 // indirect
-	github.com/bytedance/sonic v1.15.4 // indirect
-	github.com/bytedance/sonic/loader v0.5.2 // indirect
+	github.com/bytedance/sonic v1.16.0 // indirect
+	github.com/bytedance/sonic/loader v0.5.3 // indirect
 	github.com/cloudwego/base64x v0.1.6 // indirect
 	github.com/dunglas/httpsfv v1.1.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
 	github.com/julienschmidt/httprouter v1.3.0 // indirect
-	github.com/rasky/go-xdr v0.0.0-20170124162913-1a41d1a06c93 // indirect
-	github.com/klauspost/compress v1.20.1 // indirect
+	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/klauspost/reedsolomon v1.14.2 // indirect
 	github.com/oschwald/geoip2-golang v1.13.0 // indirect
 	github.com/oschwald/maxminddb-golang v1.13.1 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
-	github.com/quic-go/quic-go v0.64.1 // indirect
-	github.com/quic-go/webtransport-go v0.13.0 // indirect
+	github.com/quic-go/quic-go v0.66.1-0.20261206062329-6b89a2d7a583 // indirect
+	github.com/quic-go/webtransport-go v0.14.0 // indirect
+	github.com/rasky/go-xdr v0.0.0-20170124162913-1a41d1a06c93 // indirect
 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
-	go.sia.tech/jape v0.14.4 // indirect
-	go.sia.tech/mux v1.5.4 // indirect
+	go.sia.tech/jape v0.14.5 // indirect
+	go.sia.tech/mux v1.6.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	golang.org/x/arch v0.0.0-20210923205945-b76863e36670 // indirect
-	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
-	golang.org/x/tools v0.53.0 // indirect
+	golang.org/x/tools v0.54.0 // indirect
 	lukechampine.com/frand v1.5.1 // indirect
 )

@@ -93,8 +93,8 @@ func TestCommandHelpCoversFileCommands(t *testing.T) {
 		}
 	}
 	for _, c := range []string{"share", "fetch"} {
-		if commandHelp[c] != "" {
-			t.Errorf("%s is not available yet and must have no --help text", c)
+		if commandHelp[c] == "" {
+			t.Errorf("%s is available again and must have --help text", c)
 		}
 	}
 	if !strings.Contains(commandHelp["upload"], "--as") || !strings.Contains(commandHelp["upload"], "--quiet") {

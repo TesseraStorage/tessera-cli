@@ -122,6 +122,11 @@ type (
 		ListObjects(account proto.Account, cursor Cursor, limit int) ([]ObjectEvent, error)
 		SharedObject(account proto.Account, key types.Hash256) (SharedObject, error)
 
+		CreateShareLink(account proto.Account, objectKey types.Hash256, req ShareLinkRequest) (ShareLink, error)
+		ShareLinks(account proto.Account, limit int) ([]ShareLink, error)
+		RevokeShareLink(account proto.Account, id string) (ShareLink, error)
+		SharedObjectByLink(account proto.Account, key types.Hash256, linkID string) (SharedObject, error)
+
 		ObjectsForSlab(slabID SlabID) ([]SlabObject, error)
 		SectorStats() (SectorsStats, error)
 

@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -928,96 +926,6 @@ func deleteVersions(ctx context.Context, rt *Remote, entry *IndexEntry) error {
 		}
 	}
 	return nil
-}
-
-func cmdShare(name string) {
-	cfg, err := loadConfig()
-	if err != nil {
-		fatal("Not logged in. Run 'tessera login' first.")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-
-	rt, idx, cleanup, err := connectForWrite(ctx, cfg)
-	if err != nil {
-		fatal("%v", err)
-	}
-	defer cleanup()
-
-	entry, err := idx.lookup(name)
-	if err != nil {
-		fatal("%v", err)
-	}
-
-	sharedURL, err := rt.sdk.CreateSharedObjectURL(ctx, mustObjectID(entry.ObjectID), time.Now().Add(30*24*time.Hour))
-	if err != nil {
-		fatal("share: %v", err)
-	}
-
-	fmt.Printf("Share link (valid 30 days):\n  %s\n", sharedURL)
-	fmt.Println("Anyone with this link can download the file.")
-	fmt.Println()
-	fmt.Printf("Download with:  tessera fetch \"%s\" %s\n", sharedURL, filepath.Base(entry.Path))
-}
-
-func cmdFetch(sharedURL, outName string) {
-	cfg, err := loadConfig()
-	if err != nil {
-		fatal("Not logged in. Run 'tessera login' first.")
-	}
-
-	if outName == "" {
-		parts := strings.Split(sharedURL, "/")
-		for i, p := range parts {
-			if p == "objects" && i+1 < len(parts) {
-				outName = "download-" + parts[i+1][:12]
-				break
-			}
-		}
-	}
-	if outName == "" {
-		outName = "download"
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
-
-	sdk, cleanup, err := connectSDK(ctx, cfg)
-	if err != nil {
-		fatal("%v", err)
-	}
-	defer cleanup()
-
-	fmt.Printf("Downloading from shared link...\n")
-
-	start := time.Now()
-	rc, err := sdk.DownloadSharedObject(ctx, sharedURL)
-	if err != nil {
-		fatal("download: %v", explainTransferError(cfg, err, false))
-	}
-	defer rc.Close()
-
-	out, err := os.Create(outName)
-	if err != nil {
-		fatal("create %s: %v", outName, err)
-	}
-	defer out.Close()
-
-	hasher := sha256.New()
-	tee := io.TeeReader(rc, hasher)
-	transferProgress.Start("↓ "+filepath.Base(outName), 0, "downloading")
-	n, err := io.Copy(out, &countingReader{r: tee, fn: transferProgress.Add})
-	transferProgress.Finish()
-	if err != nil {
-		fatal("read: %v", err)
-	}
-
-	elapsed := time.Since(start)
-	speed := float64(n) / elapsed.Seconds() / (1 << 20)
-	fmt.Printf("Downloaded %s in %.1fs (%.2f MiB/s)\n", formatBytes(uint64(n)), elapsed.Seconds(), speed)
-	fmt.Printf("SHA-256: %s\n", hex.EncodeToString(hasher.Sum(nil)))
-	fmt.Printf("Saved as: %s\n", outName)
 }
 
 // cmdIndex rebuilds or reports on the local index.
