@@ -123,6 +123,10 @@ build/
 | `list [prefix]` | Files with real paths, sizes and dates (dates in your local time zone, labelled). Trashed files and earlier versions are not listed (see `trash list` and `versions`); `--json` gives `"files": []` when there are none |
 | `upload <path> [--as <remote>] [--quiet] [--json]` | Upload a file **or a whole folder** (a folder without `--as` goes under `tessera/<folder name>/`). Unknown options, an invalid `--as` (absolute, `..`, or inside `.tessera-trash`/`.tessera-versions`) and unreadable files are refused before anything else, including the balance check. During technical validation a file over 40 MiB is refused before upload; with a balance, any size. Uploading to a path that already holds a file keeps the previous copy as an earlier version (see `versions`). `--json`: `ok`, `uploaded`, `failed`, `bytes`, `files` (path, size, sha256, object_id), `errors`. Retrying an upload that already went through stores a second copy (an earlier version with the same content; there is no idempotency key): before retrying, check `list --json` for the path with the same `sha256`. `tessera optimize` removes such identical earlier copies |
 | `download <path> [--out <file>] [--offset <bytes>] [--length <bytes>]` | Download + SHA-256 verification; with `--offset`/`--length` only that byte range (only the slabs covering it are fetched). `--out` is checked before anything is downloaded (a folder, or a location that cannot be written, is refused; missing folders are created). Interrupted downloads restart from the beginning; resume by hand with `--offset` = bytes already on disk. Ctrl-C removes the partial `.tessera-tmp-*` file. One left by a killed download is removed by the next download into that folder once it is 15 minutes old; a download that is still running, even a stalled or stopped one, holds its file locked and it is never removed. If the partial file disappears anyway, the download fails with a clear "run the download again" error and the existing file is left unchanged |
+| `share <path> [--ttl <duration>] [--single-use] [--json]` | Create a signed read-only link to one stored file, bound to this account and that object (default 24h; longest 720h = 30 days, e.g. `--ttl 30m`, `--ttl 168h`). `--single-use` makes the link stop working after the first completed read (the indexer consumes it atomically; a cancelled or failed read does not consume it). `--json`: `id`, `url`, `path`, `object_key`, `sha256`, `size`, `single_use`, `expires_at`, `created_at`. Keep the whole link intact: the decryption key rides in the `#` fragment, which never reaches the server; the URL itself answers with the file's slab metadata JSON, so a plain `curl` gets metadata, not bytes — the recipient downloads with `tessera fetch` |
+| `share --list [--json]` | List your account's share links, newest first, with state (`active`, `consumed`, `revoked`, `expired`), expiry and object id |
+| `share --revoke <id> [--json]` | Revoke one of your share links immediately — it stops working at once; revoking twice is harmless |
+| `fetch <shared-url> [out]` | Download a file from a share link and verify its SHA-256 (default name `download-<first 12 characters of the object id>`). Needs a logged-in account: it reads the host list with your key, and the file is fetched from the storage hosts, not the sharer's account. A single-use link is consumed by the first completed read; revoked, expired and already-used links fail with a clear message |
 | `delete <path>\|<folder>/ [--purge] [--yes]` | Move a file to the trash, or every file under a folder (`delete photos/`). `--purge` deletes permanently, with the file's earlier versions. Asks for confirmation in a terminal; without a terminal (scripts, agents) `--yes` is required, otherwise nothing changes and the exit status is 1. When a file has an earlier version, trashing it makes the newest earlier version the current file (the command says so) |
 | `mv <src> <dst> [--force] [--json]` | Rename or move a stored file or folder without transferring data. A destination ending in `/` (or an existing remote folder) keeps the file name. A source that names a folder moves every file under it. It moves only the current copy. If the file has an earlier version, the newest earlier version becomes the current file at the old path; otherwise the old path is empty. Re-running an interrupted folder move sends the remaining files to the same destination folder. `--force` replaces an existing destination (moved to the trash). |
 | `optimize [prefix] [--dry-run] [--yes] [--json]` | Repack files in under-filled 40 MiB blocks into as few blocks as possible. Before repacking it removes earlier versions that are byte-identical (same SHA-256) to the current file at that path; earlier versions with different content are kept. Shows the plan (files, stored size now and after, one-off download+upload cost from live prices, monthly savings, payback, estimated time) and asks before running. `--dry-run` prints the plan only; `--yes` skips the prompt. |
@@ -141,8 +145,8 @@ build/
 | `help` | Show help |
 
 Add `--json` to `list`, `status`, `find`, `usage`, `config`, `index`,
-`audit`, `topup`, `account`, `mv`, `optimize`, `upload`, `versions`, `whoami`
-and `update --check` for scripting. JSON key names never change between
+`audit`, `topup`, `account`, `mv`, `optimize`, `upload`, `versions`, `whoami`,
+`share` (create, `--list`, `--revoke`) and `update --check` for scripting. JSON key names never change between
 releases; empty lists are `[]`, not `null`. Errors are not always JSON: a
 usage error or bad input found before the command runs, and a balance block
 before an upload, print plain text to stderr and exit non-zero, so check the
@@ -431,6 +435,13 @@ in `account --json` to avoid duplication. `trial_credit_usd` is deprecated
   against the SHA-256 recorded at upload before it replaces an existing file.
   On a mismatch the command fails and the existing file is kept. Byte-range
   reads (`--offset`/`--length`) have no reference hash and are not checked.
+- **Share links are enforced server-side.** `tessera share` creates a signed
+  read-only link bound to one account and one file. It stops working when it
+  expires, when you run `tessera share --revoke <id>`, or (with
+  `--single-use`) after the first completed read. The decryption key stays in
+  the link's `#` fragment and never reaches the server; recipients download
+  with `tessera fetch` (their own login is required — the file comes from the
+  storage hosts, not from the sharer's account).
 
 ## What happens under the hood
 
