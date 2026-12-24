@@ -13,6 +13,8 @@
 //	tessera upload      Upload a file or folder
 //	tessera download    Download a file
 //	tessera delete      Delete a file
+//	tessera share       Share a file with a link / list or revoke share links
+//	tessera fetch       Download a file from a share link
 //	tessera mv          Rename or move a stored file or folder
 //	tessera optimize    Repack under-filled 40 MiB blocks
 //	tessera find        Search your files
@@ -141,6 +143,18 @@ func main() {
 			usageError("delete <path> [--purge] [--yes]")
 		}
 		cmdDelete(args)
+	case "share":
+		cmdShare(args)
+	case "fetch":
+		pos := positional(args)
+		if len(pos) < 1 {
+			usageError("fetch <shared-url> [out]")
+		}
+		outName := ""
+		if len(pos) > 1 {
+			outName = pos[1]
+		}
+		cmdFetch(pos[0], outName)
 	case "mv", "move", "rename":
 		if len(positional(args)) < 2 {
 			usageError("mv <src> <dst> [--force] [--json]")
@@ -256,6 +270,53 @@ nothing is changed and the exit status is 1.
 
 When an earlier version of the file is kept (see 'tessera versions'), moving
 the file to the trash makes the newest earlier version the current file.
+`,
+	"share": `Usage: {exe} share <path> [--ttl 24h] [--single-use] [--json]
+       {exe} share --list [--json]
+       {exe} share --revoke <id> [--json]
+
+Share one stored file with a signed link; whoever has the link can download
+the file with 'tessera fetch <link>' until the link expires or is revoked.
+
+  --ttl <duration>    How long the link works (default 24h; longest 720h/30d).
+                      Examples: 30m, 4h, 24h, 168h
+  --single-use        The link stops working after the first completed read by
+                      'tessera fetch' (the indexer consumes it atomically)
+  --list              List your share links (id, state, expiry, object)
+  --revoke <id>       Revoke one of your links immediately; it stops working at
+                      once. Revoking twice is harmless
+  --json              Machine-readable output: id, url, path, object_key,
+                      sha256, size, single_use, expires_at, created_at
+                      (--list: link views; --revoke: the revoked link)
+
+The link is a signed read-only URL for the file plus a server-side link id
+(?sl=<id>): the link is bound to this account and this object, and
+expiry/revocation/single use are enforced by the indexer. The URL still
+returns the file's slab metadata JSON (the decryption key rides in the URL
+fragment, which never reaches the server), so a plain 'curl' gets metadata,
+not bytes — download with 'tessera fetch'.
+
+Share links default to multi-use: they keep working until they expire unless
+--single-use is given. A revoked or expired link answers 410 Gone with the
+reason. Listing shows every link of this account, newest first.
+`,
+	"fetch": `Usage: {exe} fetch <shared-url> [out]
+
+Download a file from a share link and verify its SHA-256.
+
+  out   Local file name (default: download-<first 12 characters of the object
+        id>)
+
+The share link carries the file's encryption key in its fragment (the part
+after #), so keep the whole link intact. A one-time link works only once: the
+first completed read consumes it, and later fetches fail with 'share link has
+already been used'. A cancelled or failed read does not consume it. A revoked
+link fails with 'share link has been revoked'; an expired one with 'share link
+has expired'.
+
+'tessera fetch' needs a logged-in account (it reads the host list with this
+account's key); the file itself is fetched from the hosts, not from the
+sharer's account.
 `,
 	"mv": `Usage: {exe} mv <src> <dst> [--force] [--json]
 
@@ -486,6 +547,12 @@ Files:
                              --quiet / TESSERA_QUIET=1 hides it)
   {exe} delete <path>           Move a file (or <folder>/) to the trash; --purge deletes
                              permanently; needs --yes without a terminal
+  {exe} share <path> [--ttl 24h] [--single-use] [--json]
+                             Share a file with a signed link (default 24h,
+                             longest 30 days; --single-use: one download)
+  {exe} share --list | --revoke <id>
+                             List your share links or revoke one immediately
+  {exe} fetch <shared-url> [out]  Download a file from a share link
   {exe} mv <src> <dst>          Rename or move a stored file or folder
   {exe} optimize [prefix]       Repack under-filled 40 MiB blocks
 

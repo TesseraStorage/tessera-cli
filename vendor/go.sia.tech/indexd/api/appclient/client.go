@@ -313,13 +313,41 @@ func (c *Client) SharedHosts(ctx context.Context, sharingKey types.PrivateKey, o
 	return
 }
 
-func (c *Client) CreateSharedObjectURL(ctx context.Context, appKey types.PrivateKey, objectKey types.Hash256, masterKey []byte, validUntil time.Time) (string, error) {
+func (c *Client) ShareURL(appKey types.PrivateKey, objectKey types.Hash256, masterKey []byte, validUntil time.Time, linkID string) (string, error) {
 	u, _, err := Sign(appKey, validUntil, http.MethodGet, fmt.Sprintf("%s/objects/%s/shared", c.baseURL, objectKey), nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to sign request: %w", err)
 	}
+	if linkID != "" {
+		q := u.Query()
+		q.Set("sl", linkID)
+		u.RawQuery = q.Encode()
+	}
 	u.Fragment = fmt.Sprintf("encryption_key=%s", base64.URLEncoding.EncodeToString(masterKey))
 	return u.String(), nil
+}
+
+func (c *Client) CreateSharedObjectURL(ctx context.Context, appKey types.PrivateKey, objectKey types.Hash256, masterKey []byte, validUntil time.Time) (string, error) {
+	return c.ShareURL(appKey, objectKey, masterKey, validUntil, "")
+}
+
+func (c *Client) CreateShareLink(ctx context.Context, appKey types.PrivateKey, objectKey types.Hash256, req slabs.ShareLinkRequest) (link slabs.ShareLink, err error) {
+	err = c.signedRequestJSON(ctx, appKey, http.MethodPost, fmt.Sprintf("/objects/%s/share-links", objectKey), req, &link)
+	return
+}
+
+func (c *Client) ShareLinks(ctx context.Context, appKey types.PrivateKey, opts ...api.URLQueryParameterOption) (links []slabs.ShareLink, err error) {
+	values := url.Values{}
+	for _, opt := range opts {
+		opt(values)
+	}
+	err = c.signedRequestJSON(ctx, appKey, http.MethodGet, "/share-links?"+values.Encode(), nil, &links)
+	return
+}
+
+func (c *Client) RevokeShareLink(ctx context.Context, appKey types.PrivateKey, id string) (link slabs.ShareLink, err error) {
+	err = c.signedRequestJSON(ctx, appKey, http.MethodDelete, fmt.Sprintf("/share-links/%s", id), nil, &link)
+	return
 }
 
 func (c *Client) SharedObject(ctx context.Context, sharedURL string) (slabs.SharedObject, []byte, error) {

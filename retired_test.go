@@ -10,13 +10,14 @@ import (
 	"testing"
 )
 
-// The not-available-yet commands are absent from the main help and from
-// the per-command help, and their message names the command.
-func TestNotAvailableYetCommandsHiddenFromHelp(t *testing.T) {
+// Share links are available again: the top-level usage text and the
+// per-command help name share and fetch, and neither sits in the
+// not-available-yet set.
+func TestShareAndFetchAreAvailable(t *testing.T) {
 	low := strings.ToLower(usageText)
-	for _, bad := range []string{"{exe} share", "{exe} fetch", "anyone with the link"} {
-		if strings.Contains(low, bad) {
-			t.Errorf("usage text still mentions %q", bad)
+	for _, want := range []string{"{exe} share", "{exe} fetch"} {
+		if !strings.Contains(low, want) {
+			t.Errorf("usage text missing %q", want)
 		}
 	}
 	for _, want := range []string{"{exe} sync", "{exe} folder", "{exe} service"} {
@@ -24,24 +25,28 @@ func TestNotAvailableYetCommandsHiddenFromHelp(t *testing.T) {
 			t.Errorf("usage text missing %q", want)
 		}
 	}
-	for _, h := range commandHelp {
-		l := strings.ToLower(h)
-		if strings.Contains(l, "anyone with the link") {
-			t.Errorf("command help still points at share: %q", h)
+	for _, c := range []string{"share", "fetch"} {
+		if notAvailableYetCommands[c] {
+			t.Errorf("%s is still listed as not available yet", c)
+		}
+		if strings.TrimSpace(commandHelp[c]) == "" {
+			t.Errorf("no --help text for %s", c)
 		}
 	}
-	for _, c := range []string{"share", "fetch"} {
-		m := notAvailableYetMessage(c)
-		if !strings.Contains(m, "not available yet") || !strings.Contains(m, " "+c+"'") {
-			t.Errorf("message for %s: %q", c, m)
-		}
+	if !strings.Contains(commandHelp["share"], "--ttl") || !strings.Contains(commandHelp["share"], "--single-use") || !strings.Contains(commandHelp["share"], "--revoke") {
+		t.Error("share help must document --ttl, --single-use and --revoke")
+	}
+	// The message helper still names the command when one is disabled.
+	m := notAvailableYetMessage("sync")
+	if !strings.Contains(m, "not available yet") || !strings.Contains(m, " sync'") {
+		t.Errorf("message: %q", m)
 	}
 }
 
-// End to end through the built binary: each retired command (with
-// subcommands, aliases and --help) prints the message and exits non-zero
-// without needing a login.
-func TestNotAvailableYetCommandsExitNonZero(t *testing.T) {
+// End to end through the built binary: share/fetch reach their own help and
+// argument checks (no longer the retired-command message), without needing a
+// login for help or usage errors.
+func TestShareAndFetchEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the binary")
 	}
@@ -53,21 +58,70 @@ func TestNotAvailableYetCommandsExitNonZero(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-mod=vendor", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	cases := [][]string{
-		{"share", "a.txt"}, {"share", "--help"},
-		{"fetch", "https://example.com/x"}, {"fetch"},
-	}
-	for _, args := range cases {
+	env := append(os.Environ(), "TESSERA_HOME="+filepath.Join(dir, "home"), "HOME="+dir)
+	run := func(args ...string) (string, error) {
 		cmd := exec.Command(bin, args...)
-		cmd.Env = append(os.Environ(), "TESSERA_HOME="+filepath.Join(dir, "home"), "HOME="+dir)
+		cmd.Env = env
 		out, err := cmd.CombinedOutput()
-		var ee *exec.ExitError
-		if !errors.As(err, &ee) || ee.ExitCode() == 0 {
-			t.Errorf("%v: want non-zero exit, got %v\n%s", args, err, out)
+		return string(out), err
+	}
+
+	// --help exits 0 and prints the command's own usage.
+	out, err := run("share", "--help")
+	if err != nil {
+		t.Fatalf("share --help: %v\n%s", err, out)
+	}
+	for _, want := range []string{"Usage:", "--ttl", "--single-use", "--revoke", "tessera fetch"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("share --help missing %q:\n%s", want, out)
 		}
-		if !strings.Contains(string(out), "is not available yet") {
-			t.Errorf("%v: missing message:\n%s", args, out)
+	}
+	out, err = run("fetch", "--help")
+	if err != nil {
+		t.Fatalf("fetch --help: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Usage:") || !strings.Contains(out, "fetch <shared-url>") {
+		t.Errorf("fetch --help:\n%s", out)
+	}
+
+	// Usage errors exit non-zero and never mention the retired-command text.
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"fetch"}, "Usage:"},
+		{[]string{"share"}, "Usage:"},
+		{[]string{"share", "a.txt", "--ttl", "nope"}, "--ttl \"nope\" is not a positive duration"},
+		{[]string{"share", "a.txt", "--ttl", "721h"}, "too long"},
+		{[]string{"share", "--list", "--revoke", "abc"}, "--list and --revoke cannot be combined"},
+		{[]string{"share", "--list", "--single-use"}, "--single-use applies to a new link only"},
+		{[]string{"share", "--list", "a.txt"}, "takes no path"},
+	}
+	for _, c := range cases {
+		out, err := run(c.args...)
+		if err == nil {
+			t.Errorf("%v: want non-zero exit\n%s", c.args, out)
 		}
+		if !strings.Contains(out, c.want) {
+			t.Errorf("%v: missing %q:\n%s", c.args, c.want, out)
+		}
+		if strings.Contains(out, "not available yet") {
+			t.Errorf("%v: retired-command message:\n%s", c.args, out)
+		}
+	}
+
+	// With valid arguments and no config, the command reaches the login gate.
+	out, err = run("share", "a.txt")
+	if err == nil || !strings.Contains(out, "Not logged in") {
+		t.Errorf("share a.txt without config: %v\n%s", err, out)
+	}
+	out, err = run("share", "--list")
+	if err == nil || !strings.Contains(out, "Not logged in") {
+		t.Errorf("share --list without config: %v\n%s", err, out)
+	}
+	out, err = run("fetch", "https://example.com/objects/ab/shared")
+	if err == nil || !strings.Contains(out, "Not logged in") {
+		t.Errorf("fetch without config: %v\n%s", err, out)
 	}
 }
 

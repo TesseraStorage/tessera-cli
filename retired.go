@@ -6,15 +6,14 @@ import (
 	"path/filepath"
 )
 
-// Tessera launches as storage only: put bytes, get bytes, pay. Folder sync,
-// the drop-in folder, its background watcher and share links are not part of
-// it. The commands stay recognised so scripts and older habits get a clear
-// answer instead of "Unknown command", and they exit non-zero. Their code is
-// kept in the tree but is not reachable from the command line.
-var notAvailableYetCommands = map[string]bool{
-	"share": true,
-	"fetch": true,
-}
+// Tessera launches as storage only: put bytes, get bytes, pay. A command
+// listed here stays recognised so scripts and older habits get a clear answer
+// instead of "Unknown command", and it exits non-zero; its code is kept in the
+// tree but is not reachable from the command line.
+//
+// Nothing is disabled right now: share links are back (share, fetch; see
+// share.go and 'tessera share --help').
+var notAvailableYetCommands = map[string]bool{}
 
 // serviceNotAvailableYet lists service subcommands that are still disabled.
 // Folder sync is available again, so install, start and restart work.
