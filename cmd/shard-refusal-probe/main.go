@@ -10,6 +10,12 @@
 // The previous run's probe object is deleted after a completed run so only
 // the newest probe object remains on the account.
 //
+// The "run" subcommand can also be split into "run --upload-only --state
+// <file>" and "run --download-only --state <file>" so a wrapper can wait for a
+// fresh funding pass between the upload and the download; --phase-marker-epoch
+// records the marker the download was phased to. Without the split flags it
+// uploads and downloads in one pass as before.
+//
 // The "download" subcommand remains for one fixed object (the legacy
 // baseline): it downloads the object and reports the same schema-3 fields.
 //
@@ -24,6 +30,10 @@
 //
 //	shard-refusal-probe profiles
 //	shard-refusal-probe --profile <name> run --slabs 640 \
+//	    [--continue-on-slab-failure] [--shard-failures-report <path>] [--host-hints on|off]
+//	shard-refusal-probe --profile <name> run --upload-only --state <path> --slabs 640 \
+//	    [--shard-failures-report <path>] [--host-hints on|off]
+//	shard-refusal-probe --profile <name> run --download-only --state <path> [--phase-marker-epoch <unix>] \
 //	    [--continue-on-slab-failure] [--shard-failures-report <path>] [--host-hints on|off]
 //	shard-refusal-probe --profile <name> download --object-key <hex> \
 //	    [--continue-on-slab-failure] [--shard-failures-report <path>] [--host-hints on|off]
@@ -332,9 +342,66 @@ type shardFailuresReport struct {
 	TrayExpiresAt string `json:"tray_expires_at"`
 	// TrayPreviousOverlap is how many hosts in this tray also appeared in the
 	// previous probe report's tray (a fresh tray must not be the same set).
-	TrayPreviousOverlap    int      `json:"tray_previous_overlap,omitempty"`
+	TrayPreviousOverlap int `json:"tray_previous_overlap,omitempty"`
+	// PhaseMarkerEpoch is the funding_pass_marker.finished_at (unix seconds)
+	// the download was phased to by the wrapper (--phase-marker-epoch).
+	PhaseMarkerEpoch       int64    `json:"phase_marker_epoch,omitempty"`
+	PhaseOffsetS           int64    `json:"phase_offset_s,omitempty"`
 	DeletedPreviousObjects []string `json:"deleted_previous_objects,omitempty"`
 	CleanupErrors          []string `json:"cleanup_errors,omitempty"`
+}
+
+// runState is the handoff between "run --upload-only" and "run --download-only":
+// everything the download stage needs to read the same fresh object from the
+// same fresh tray and still write a full schema-4 report.
+type runState struct {
+	SchemaVersion       int       `json:"schema_version"`
+	ObjectKey           string    `json:"object_key"`
+	Slabs               int       `json:"slabs"`
+	UploadedBytes       uint64    `json:"uploaded_bytes"`
+	Profile             string    `json:"profile"`
+	TrayHosts           []string  `json:"tray_hosts"`
+	TrayRequested       int       `json:"tray_requested_hosts"`
+	TrayGeo             *geoPoint `json:"tray_geo"`
+	TrayFetchedAt       string    `json:"tray_fetched_at"`
+	TrayExpiresAt       string    `json:"tray_expires_at"`
+	TrayPreviousOverlap int       `json:"tray_previous_overlap"`
+	UploadStartedAt     string    `json:"upload_started_at"`
+	UploadFinishedAt    string    `json:"upload_finished_at"`
+	UploadDurationMs    int64     `json:"upload_duration_ms"`
+	UploadCompleted     bool      `json:"upload_completed"`
+}
+
+func writeRunState(path string, st runState) error {
+	buf, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal state: %w", err)
+	}
+	if err := os.WriteFile(path, buf, 0o600); err != nil {
+		return fmt.Errorf("write state: %w", err)
+	}
+	return nil
+}
+
+func readRunState(path string) (runState, error) {
+	var st runState
+	buf, err := os.ReadFile(path)
+	if err != nil {
+		return st, fmt.Errorf("read state: %w", err)
+	}
+	if err := json.Unmarshal(buf, &st); err != nil {
+		return st, fmt.Errorf("parse state: %w", err)
+	}
+	if st.ObjectKey == "" {
+		return st, fmt.Errorf("state %s has no object_key", path)
+	}
+	if st.TrayGeo == nil {
+		return st, fmt.Errorf("state %s has no tray_geo", path)
+	}
+	if len(st.TrayHosts) != trayHostCount {
+		return st, fmt.Errorf("state %s has %d tray hosts, want %d", path, len(st.TrayHosts), trayHostCount)
+	}
+	return st, nil
 }
 
 // collector accumulates the SDK's download callbacks. The SDK may call them
@@ -562,6 +629,7 @@ type reportBase struct {
 	trayOverlapPrev  int
 	deletedPrevObjs  []string
 	cleanupErrs      []string
+	phaseMarkerEpoch int64
 }
 
 func buildShardReport(key types.Hash256, obj siastorage.Object, out downloadOutcome, base reportBase) (shardFailuresReport, int) {
@@ -698,6 +766,10 @@ func buildShardReport(key types.Hash256, obj siastorage.Object, out downloadOutc
 		TrayPreviousOverlap:     base.trayOverlapPrev,
 		DeletedPreviousObjects:  base.deletedPrevObjs,
 		CleanupErrors:           base.cleanupErrs,
+	}
+	if base.phaseMarkerEpoch > 0 {
+		report.PhaseMarkerEpoch = base.phaseMarkerEpoch
+		report.PhaseOffsetS = out.started.Unix() - base.phaseMarkerEpoch
 	}
 	if base.freshObject {
 		report.UploadStartedAt = base.uploadStartedAt.Format(time.RFC3339)
@@ -902,6 +974,8 @@ func main() {
 	appKeyFile := fs.String("app-key-file", "", "read the app key (hex) from this file")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "usage: shard-refusal-probe [--profile <name>] [--indexer <url>] [--app-key-file <path>] run --slabs 640 [--continue-on-slab-failure] [--shard-failures-report <path>] [--host-hints on|off]\n")
+		fmt.Fprintf(fs.Output(), "       shard-refusal-probe [--profile <name>] [--indexer <url>] [--app-key-file <path>] run --upload-only --state <path> --slabs 640 [--shard-failures-report <path>] [--host-hints on|off]\n")
+		fmt.Fprintf(fs.Output(), "       shard-refusal-probe [--profile <name>] [--indexer <url>] [--app-key-file <path>] run --download-only --state <path> [--phase-marker-epoch <unix>] [--continue-on-slab-failure] [--shard-failures-report <path>] [--host-hints on|off]\n")
 		fmt.Fprintf(fs.Output(), "       shard-refusal-probe [--profile <name>] [--indexer <url>] [--app-key-file <path>] download --object-key <hex> [--continue-on-slab-failure] [--shard-failures-report <path>] [--host-hints on|off]\n")
 	}
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -1059,12 +1133,131 @@ func cleanupPreviousObjects(ctx context.Context, sdk *siastorage.SDK, current ty
 	return deleted, errs
 }
 
+// freshTray is a freshly drawn geo point and the exact 40-host tray returned
+// for it.
+type freshTray struct {
+	lat, lon  float64
+	keys      []string
+	fetchedAt time.Time
+	overlap   int
+}
+
+func prepareFreshTray(ctx context.Context, ac *appclient.Client, appKey types.PrivateKey, prevTray []string) (freshTray, error) {
+	var t freshTray
+	const trayAttempts = 4
+	var lastTrayErr error
+	for attempt := 0; attempt < trayAttempts; attempt++ {
+		lat, lon, err := randomGeoPoint()
+		if err != nil {
+			return t, fmt.Errorf("geo point: %w", err)
+		}
+		trayInfos, herr := ac.Hosts(ctx, appKey, api.WithLimit(trayHostCount), withGeoPoint(lat, lon))
+		if herr != nil {
+			return t, fmt.Errorf("fetch tray: %w", herr)
+		}
+		trayAt := time.Now().UTC()
+		keys := make([]string, len(trayInfos))
+		for i, h := range trayInfos {
+			keys[i] = h.PublicKey.String()
+		}
+		if len(keys) != trayHostCount {
+			lastTrayErr = fmt.Errorf("tray has %d hosts, want exactly %d", len(keys), trayHostCount)
+			continue
+		}
+		distinct := make(map[string]struct{}, len(keys))
+		for _, k := range keys {
+			distinct[k] = struct{}{}
+		}
+		if len(distinct) != trayHostCount {
+			lastTrayErr = fmt.Errorf("tray has %d distinct hosts, want exactly %d", len(distinct), trayHostCount)
+			continue
+		}
+		if len(prevTray) > 0 && sameHostSet(keys, prevTray) {
+			lastTrayErr = fmt.Errorf("tray is identical to previous run's tray; redrawing geo point")
+			continue
+		}
+		return freshTray{lat: lat, lon: lon, keys: keys, fetchedAt: trayAt, overlap: hostOverlap(keys, prevTray)}, nil
+	}
+	return t, fmt.Errorf("fresh tray: %w", lastTrayErr)
+}
+
+func previousTrayFromReports(reportPath string) []string {
+	for _, p := range loadPreviousProbeReports(reportPath, 5) {
+		if len(p.TrayHosts) > 0 {
+			return p.TrayHosts
+		}
+	}
+	return nil
+}
+
+// uploadFreshObject uploads and pins a fresh random object to the tray, then
+// confirms every object host is inside that tray.
+func uploadFreshObject(ctx context.Context, sdk *siastorage.SDK, ac *appclient.Client, appKey types.PrivateKey, slabs int, trayKeys []string) (types.Hash256, time.Time, time.Time, uint64, error) {
+	var key types.Hash256
+	uploadStarted := time.Now().UTC()
+	obj := siastorage.NewEmptyObject()
+	uploadBytes := uint64(slabs) * uploadSlabBytes
+	reader, err := newFreshReader()
+	if err != nil {
+		return key, uploadStarted, uploadStarted, 0, fmt.Errorf("fresh data: %w", err)
+	}
+	uploadOpts := []siastorage.UploadOption{
+		siastorage.WithRedundancy(uploadDataShards, uploadParityShards),
+	}
+	if err := sdk.Upload(ctx, &obj, io.LimitReader(reader, int64(uploadBytes)), uploadOpts...); err != nil {
+		return key, uploadStarted, uploadStarted, 0, fmt.Errorf("upload: %w", err)
+	}
+	if got := len(obj.Slabs()); got != slabs {
+		return key, uploadStarted, uploadStarted, 0, fmt.Errorf("upload: got %d slabs, want %d", got, slabs)
+	}
+	key = obj.ID()
+	pinCtx, pinCancel := context.WithTimeout(ctx, 20*time.Minute)
+	err = sdk.PinObject(pinCtx, obj)
+	pinCancel()
+	if err != nil {
+		return key, uploadStarted, time.Now().UTC(), uploadBytes, fmt.Errorf("pin: %w", err)
+	}
+	uploadFinished := time.Now().UTC()
+
+	// Confirm the pinned object's hosts are all inside the geo tray.
+	objHosts, err := ac.ObjectHosts(ctx, appKey, key)
+	if err != nil {
+		return key, uploadStarted, uploadFinished, uploadBytes, fmt.Errorf("object hosts: %w", err)
+	}
+	traySet := make(map[string]struct{}, len(trayKeys))
+	for _, k := range trayKeys {
+		traySet[k] = struct{}{}
+	}
+	outside := 0
+	for _, h := range objHosts {
+		if _, ok := traySet[h.PublicKey.String()]; !ok {
+			outside++
+		}
+	}
+	if outside > 0 {
+		return key, uploadStarted, uploadFinished, uploadBytes, fmt.Errorf("upload: %d object hosts outside the %d-host tray", outside, len(trayKeys))
+	}
+	return key, uploadStarted, uploadFinished, uploadBytes, nil
+}
+
 func runFreshCommand(args []string, profileName, indexer, appKeyHex, appKeyFile string) int {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	slabs := fs.Int("slabs", 640, "number of 40 MiB slabs to upload and download")
+	uploadOnly := fs.Bool("upload-only", false, "draw a fresh tray, upload+pin a fresh object, write --state; do not download")
+	downloadOnly := fs.Bool("download-only", false, "download the object recorded in --state from its tray and write the report")
+	statePath := fs.String("state", "", "upload state file (required for --upload-only and --download-only)")
+	phaseMarkerEpoch := fs.Int64("phase-marker-epoch", 0, "funding_pass_marker.finished_at (unix seconds) the download was phased to; recorded in the report")
 	df := addDownloadFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		os.Exit(1)
+	}
+	if *uploadOnly && *downloadOnly {
+		fmt.Fprintln(os.Stderr, "run: --upload-only and --download-only are mutually exclusive")
+		return 1
+	}
+	if (*uploadOnly || *downloadOnly) && *statePath == "" {
+		fmt.Fprintln(os.Stderr, "run: --upload-only/--download-only require --state <file>")
+		return 1
 	}
 	if *slabs <= 0 {
 		fmt.Fprintln(os.Stderr, "run: --slabs must be positive")
@@ -1087,67 +1280,19 @@ func runFreshCommand(args []string, profileName, indexer, appKeyHex, appKeyFile 
 	}
 
 	ctx := context.Background()
-	prevs := loadPreviousProbeReports(*df.reportPath, 5)
-	var prevTray []string
-	for _, p := range prevs {
-		if len(p.TrayHosts) > 0 {
-			prevTray = p.TrayHosts
-			break
-		}
+	if *downloadOnly {
+		return runDownloadOnlyCommand(ctx, *statePath, df, profileName, prof, appKey, hints, *phaseMarkerEpoch)
 	}
 
 	ac := appclient.NewClient(prof.Indexer)
-	var (
-		lat, lon float64
-		trayKeys []string
-		trayAt   time.Time
-	)
-	const trayAttempts = 4
-	var lastTrayErr error
-	for attempt := 0; attempt < trayAttempts; attempt++ {
-		lat, lon, err = randomGeoPoint()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "geo point: %v\n", err)
-			return 1
-		}
-		trayInfos, herr := ac.Hosts(ctx, appKey, api.WithLimit(trayHostCount), withGeoPoint(lat, lon))
-		if herr != nil {
-			fmt.Fprintf(os.Stderr, "fetch tray: %v\n", herr)
-			return 1
-		}
-		trayAt = time.Now().UTC()
-		keys := make([]string, len(trayInfos))
-		for i, h := range trayInfos {
-			keys[i] = h.PublicKey.String()
-		}
-		if len(keys) != trayHostCount {
-			lastTrayErr = fmt.Errorf("tray has %d hosts, want exactly %d", len(keys), trayHostCount)
-			continue
-		}
-		distinct := make(map[string]struct{}, len(keys))
-		for _, k := range keys {
-			distinct[k] = struct{}{}
-		}
-		if len(distinct) != trayHostCount {
-			lastTrayErr = fmt.Errorf("tray has %d distinct hosts, want exactly %d", len(distinct), trayHostCount)
-			continue
-		}
-		if len(prevTray) > 0 && sameHostSet(keys, prevTray) {
-			lastTrayErr = fmt.Errorf("tray is identical to previous run's tray; redrawing geo point")
-			continue
-		}
-		trayKeys = keys
-		lastTrayErr = nil
-		break
-	}
-	if lastTrayErr != nil {
-		fmt.Fprintf(os.Stderr, "fresh tray: %v\n", lastTrayErr)
+	tray, err := prepareFreshTray(ctx, ac, appKey, previousTrayFromReports(*df.reportPath))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
-	overlap := hostOverlap(trayKeys, prevTray)
 
 	sdk, err := buildSDK(prof, appKey, hints,
-		siastorage.WithHostQueryOptions(api.WithLimit(trayHostCount), withGeoPoint(lat, lon)))
+		siastorage.WithHostQueryOptions(api.WithLimit(trayHostCount), withGeoPoint(tray.lat, tray.lon)))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "connect: %v\n", err)
 		return 1
@@ -1155,55 +1300,129 @@ func runFreshCommand(args []string, profileName, indexer, appKeyHex, appKeyFile 
 	defer sdk.Close()
 
 	runStarted := time.Now().UTC()
-	uploadStarted := runStarted
-	obj := siastorage.NewEmptyObject()
-	uploadBytes := uint64(*slabs) * uploadSlabBytes
-	reader, err := newFreshReader()
+	key, uploadStarted, uploadFinished, uploadBytes, err := uploadFreshObject(ctx, sdk, ac, appKey, *slabs, tray.keys)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "fresh data: %v\n", err)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
-	uploadOpts := []siastorage.UploadOption{
-		siastorage.WithRedundancy(uploadDataShards, uploadParityShards),
-	}
-	if err := sdk.Upload(ctx, &obj, io.LimitReader(reader, int64(uploadBytes)), uploadOpts...); err != nil {
-		fmt.Fprintf(os.Stderr, "upload: %v\n", err)
-		return 1
-	}
-	if got := len(obj.Slabs()); got != *slabs {
-		fmt.Fprintf(os.Stderr, "upload: got %d slabs, want %d\n", got, *slabs)
-		return 1
-	}
-	key := obj.ID()
-	pinCtx, pinCancel := context.WithTimeout(ctx, 20*time.Minute)
-	err = sdk.PinObject(pinCtx, obj)
-	pinCancel()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "pin: %v\n", err)
-		return 1
-	}
-	uploadFinished := time.Now().UTC()
+	trayGeo := &geoPoint{Lat: tray.lat, Lon: tray.lon}
 
-	// Confirm the pinned object's hosts are all inside the geo tray.
-	objHosts, err := ac.ObjectHosts(ctx, appKey, key)
+	if *uploadOnly {
+		st := runState{
+			SchemaVersion:       schemaVersion,
+			ObjectKey:           key.String(),
+			Slabs:               *slabs,
+			UploadedBytes:       uploadBytes,
+			Profile:             profileName,
+			TrayHosts:           tray.keys,
+			TrayRequested:       trayHostCount,
+			TrayGeo:             trayGeo,
+			TrayFetchedAt:       tray.fetchedAt.Format(time.RFC3339),
+			TrayExpiresAt:       "",
+			TrayPreviousOverlap: tray.overlap,
+			UploadStartedAt:     uploadStarted.Format(time.RFC3339),
+			UploadFinishedAt:    uploadFinished.Format(time.RFC3339),
+			UploadDurationMs:    uploadFinished.Sub(uploadStarted).Milliseconds(),
+			UploadCompleted:     true,
+		}
+		if err := writeRunState(*statePath, st); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		fmt.Printf("uploaded %s: %.2f GiB in %d ms; tray_size=%d geo=(%.6f,%.6f) fetched_at=%s; state=%s\n",
+			key.String(), float64(uploadBytes)/(1<<30), uploadFinished.Sub(uploadStarted).Milliseconds(),
+			len(tray.keys), tray.lat, tray.lon, tray.fetchedAt.Format(time.RFC3339), *statePath)
+		return 0
+	}
+
+	// Combined legacy run: upload then download immediately (no wrapper phasing).
+	prevs := loadPreviousProbeReports(*df.reportPath, 5)
+	obj2, err := sdk.Object(ctx, key)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "object hosts: %v\n", err)
+		fmt.Fprintf(os.Stderr, "object: %v\n", err)
 		return 1
 	}
-	traySet := make(map[string]struct{}, len(trayKeys))
-	for _, k := range trayKeys {
-		traySet[k] = struct{}{}
+	if len(obj2.Slabs()) == 0 {
+		fmt.Fprintln(os.Stderr, "object has no slabs")
+		return 1
 	}
-	outside := 0
-	for _, h := range objHosts {
-		if _, ok := traySet[h.PublicKey.String()]; !ok {
-			outside++
+	out, err := performDownload(sdk, obj2, downloadConfig{
+		continueOnSlabFailure: *df.continueOnSlabFailure,
+		maxBufferedChunks:     *df.maxBufferedChunks,
+		hostTimeout:           *df.hostTimeout,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "download: %v\n", err)
+		return 1
+	}
+
+	deleted, cleanupErrs := cleanupPreviousObjects(ctx, sdk, key, prevs)
+	runFinished := time.Now().UTC()
+
+	report, exitCode := buildShardReport(key, obj2, out, reportBase{
+		profileName:      profileName,
+		overallStarted:   runStarted,
+		overallFinished:  runFinished,
+		freshObject:      true,
+		uploadStartedAt:  uploadStarted,
+		uploadFinishedAt: uploadFinished,
+		uploadDuration:   uploadFinished.Sub(uploadStarted),
+		uploadedBytes:    uploadBytes,
+		trayHosts:        tray.keys,
+		trayRequested:    trayHostCount,
+		trayGeo:          trayGeo,
+		trayFetchedAt:    tray.fetchedAt,
+		trayExpiresAt:    "",
+		trayOverlapPrev:  tray.overlap,
+		deletedPrevObjs:  deleted,
+		cleanupErrs:      cleanupErrs,
+		phaseMarkerEpoch: *phaseMarkerEpoch,
+	})
+	if *df.reportPath != "" {
+		if err := writeReport(*df.reportPath, report); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
 		}
 	}
-	if outside > 0 {
-		fmt.Fprintf(os.Stderr, "upload: %d object hosts outside the %d-host tray\n", outside, len(trayKeys))
+	printSummary(key, report, out, hints)
+	return exitCode
+}
+
+func runDownloadOnlyCommand(ctx context.Context, statePath string, df *downloadFlagSet, profileName string, prof profile, appKey types.PrivateKey, hints bool, phaseMarkerEpoch int64) int {
+	st, err := readRunState(statePath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "run: %v\n", err)
 		return 1
 	}
+	var key types.Hash256
+	if err := key.UnmarshalText([]byte(st.ObjectKey)); err != nil {
+		fmt.Fprintf(os.Stderr, "bad object key in state: %v\n", err)
+		return 1
+	}
+	uploadStarted, err := time.Parse(time.RFC3339, st.UploadStartedAt)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "state: bad upload_started_at: %v\n", err)
+		return 1
+	}
+	uploadFinished, err := time.Parse(time.RFC3339, st.UploadFinishedAt)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "state: bad upload_finished_at: %v\n", err)
+		return 1
+	}
+	trayAt, err := time.Parse(time.RFC3339, st.TrayFetchedAt)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "state: bad tray_fetched_at: %v\n", err)
+		return 1
+	}
+	prevs := loadPreviousProbeReports(*df.reportPath, 5)
+
+	sdk, err := buildSDK(prof, appKey, hints,
+		siastorage.WithHostQueryOptions(api.WithLimit(trayHostCount), withGeoPoint(st.TrayGeo.Lat, st.TrayGeo.Lon)))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "connect: %v\n", err)
+		return 1
+	}
+	defer sdk.Close()
 
 	obj2, err := sdk.Object(ctx, key)
 	if err != nil {
@@ -1227,24 +1446,24 @@ func runFreshCommand(args []string, profileName, indexer, appKeyHex, appKeyFile 
 	deleted, cleanupErrs := cleanupPreviousObjects(ctx, sdk, key, prevs)
 	runFinished := time.Now().UTC()
 
-	trayGeo := &geoPoint{Lat: lat, Lon: lon}
 	report, exitCode := buildShardReport(key, obj2, out, reportBase{
 		profileName:      profileName,
-		overallStarted:   runStarted,
+		overallStarted:   uploadStarted,
 		overallFinished:  runFinished,
 		freshObject:      true,
 		uploadStartedAt:  uploadStarted,
 		uploadFinishedAt: uploadFinished,
 		uploadDuration:   uploadFinished.Sub(uploadStarted),
-		uploadedBytes:    uploadBytes,
-		trayHosts:        trayKeys,
+		uploadedBytes:    st.UploadedBytes,
+		trayHosts:        st.TrayHosts,
 		trayRequested:    trayHostCount,
-		trayGeo:          trayGeo,
+		trayGeo:          st.TrayGeo,
 		trayFetchedAt:    trayAt,
-		trayExpiresAt:    "",
-		trayOverlapPrev:  overlap,
+		trayExpiresAt:    st.TrayExpiresAt,
+		trayOverlapPrev:  st.TrayPreviousOverlap,
 		deletedPrevObjs:  deleted,
 		cleanupErrs:      cleanupErrs,
+		phaseMarkerEpoch: phaseMarkerEpoch,
 	})
 	if *df.reportPath != "" {
 		if err := writeReport(*df.reportPath, report); err != nil {

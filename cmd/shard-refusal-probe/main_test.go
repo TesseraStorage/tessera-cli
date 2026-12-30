@@ -180,3 +180,62 @@ func TestSameHostSetAndOverlap(t *testing.T) {
 		t.Fatalf("overlap = %d, want 2", got)
 	}
 }
+
+func TestRunStateRoundTrip(t *testing.T) {
+	path := t.TempDir() + "/state.json"
+	tray := make([]string, trayHostCount)
+	for i := range tray {
+		tray[i] = "ed25519:" + string(rune('a'+i%26)) + string(rune('0'+i/26))
+	}
+	st := runState{
+		SchemaVersion:       schemaVersion,
+		ObjectKey:           "aa",
+		Slabs:               4,
+		UploadedBytes:       4 * uploadSlabBytes,
+		Profile:             "acct605",
+		TrayHosts:           tray,
+		TrayRequested:       trayHostCount,
+		TrayGeo:             &geoPoint{Lat: 1.5, Lon: -2.5},
+		TrayFetchedAt:       "2026-12-30T00:00:00Z",
+		TrayPreviousOverlap: 3,
+		UploadStartedAt:     "2026-12-30T00:00:01Z",
+		UploadFinishedAt:    "2026-12-30T00:10:01Z",
+		UploadDurationMs:    600000,
+		UploadCompleted:     true,
+	}
+	if err := writeRunState(path, st); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readRunState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ObjectKey != st.ObjectKey || got.Slabs != st.Slabs || len(got.TrayHosts) != trayHostCount ||
+		got.TrayGeo == nil || got.TrayGeo.Lat != 1.5 || got.TrayGeo.Lon != -2.5 ||
+		got.UploadDurationMs != 600000 || got.TrayPreviousOverlap != 3 {
+		t.Fatalf("round trip mismatch: %+v", got)
+	}
+	// A short tray must be rejected.
+	st.TrayHosts = tray[:10]
+	if err := writeRunState(path, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRunState(path); err == nil {
+		t.Fatal("expected error for short tray")
+	}
+}
+
+func TestReportPhaseFields(t *testing.T) {
+	started := time.Unix(1000, 0).UTC()
+	report, _ := buildShardReport(types.Hash256{}, siastorage.NewEmptyObject(), downloadOutcome{
+		started:  started,
+		finished: started.Add(time.Second),
+		duration: time.Second,
+	}, reportBase{phaseMarkerEpoch: 940})
+	if report.PhaseMarkerEpoch != 940 {
+		t.Fatalf("phase_marker_epoch = %d, want 940", report.PhaseMarkerEpoch)
+	}
+	if report.PhaseOffsetS != 60 {
+		t.Fatalf("phase_offset_s = %d, want 60", report.PhaseOffsetS)
+	}
+}
