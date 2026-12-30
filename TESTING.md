@@ -100,7 +100,10 @@ replace go.sia.tech/siastorage => ../siastorage
   `github.com/TesseraStorage/tessera-sdk-go` commit
   `77de842eedae015b623c1cf33cfee105d406c919` (merged pull request 8). The CLI keeps building that
   vendored tree because it links the private indexd fork's `appclient`
-  package. Update this note when that host-pool logic changes.
+  package. `WithHostQueryOptions`/`hostQueryOpts` was added locally to the
+  vendored `sdk.go` (fetchHosts) so shard-refusal-probe can constrain the SDK's
+  GET /hosts roster to one geo tray; carry that option upstream if the vendored
+  tree is refreshed. Update this note when that host-pool logic changes.
 
 Both are required together. A dependency's own `replace` directives are
 ignored, and the `siastorage` fork calls `appClient.ObjectHosts`, which exists
