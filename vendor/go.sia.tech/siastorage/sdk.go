@@ -110,6 +110,8 @@ type (
 		wrapHosts  func(HostClient) HostClient
 		hostsCache *hostCache
 
+		hostQueryOpts []api.URLQueryParameterOption
+
 		rankHosts bool
 
 		newHosts func(*hostCache) hostClient
@@ -970,7 +972,8 @@ func (s *SDK) fetchHosts(ctx context.Context) (all []hosts.HostInfo, _ error) {
 
 	var exhausted bool
 	for offset := 0; !exhausted; offset += batchSize {
-		batch, err := s.app.Hosts(ctx, s.appKey, api.WithOffset(offset), api.WithLimit(batchSize))
+		queryOpts := append([]api.URLQueryParameterOption{api.WithOffset(offset), api.WithLimit(batchSize)}, s.hostQueryOpts...)
+		batch, err := s.app.Hosts(ctx, s.appKey, queryOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch hosts from indexer: %w", err)
 		} else if len(batch) < batchSize {
@@ -1163,6 +1166,15 @@ func WithLogger(log *zap.Logger) Option {
 func WithHostRanking() Option {
 	return func(s *SDK) {
 		s.rankHosts = true
+	}
+}
+
+// WithHostQueryOptions adds query parameters (e.g. lat/lon, limit) to every
+// GET /hosts call the SDK makes to build its host roster. Options are applied
+// in order, so a later option overrides the SDK's default offset/limit.
+func WithHostQueryOptions(opts ...api.URLQueryParameterOption) Option {
+	return func(s *SDK) {
+		s.hostQueryOpts = append(s.hostQueryOpts, opts...)
 	}
 }
 

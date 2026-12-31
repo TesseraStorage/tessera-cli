@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os/user"
 	"runtime"
 	"sync"
@@ -113,5 +114,128 @@ func TestConfigPathWithoutHome(t *testing.T) {
 	t.Setenv("HOME", "/home/x")
 	if got, want := configPath(), "/home/x/.config/sia-benchmark/config.toml"; got != want {
 		t.Fatalf("configPath() with HOME = %q, want %q", got, want)
+	}
+}
+
+func TestRandomGeoPoint(t *testing.T) {
+	seen := map[[2]float64]bool{}
+	for i := 0; i < 32; i++ {
+		lat, lon, err := randomGeoPoint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lat < -90 || lat > 90 || lon < -180 || lon > 180 {
+			t.Fatalf("geo out of range: lat=%f lon=%f", lat, lon)
+		}
+		seen[[2]float64{lat, lon}] = true
+	}
+	if len(seen) < 32 {
+		t.Fatalf("expected 32 distinct geo points, got %d", len(seen))
+	}
+}
+
+func TestFreshReaderProducesFreshBytes(t *testing.T) {
+	a, err := newFreshReader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := newFreshReader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bufA := make([]byte, 4096)
+	bufB := make([]byte, 4096)
+	if _, err := io.ReadFull(a, bufA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(b, bufB); err != nil {
+		t.Fatal(err)
+	}
+	zeros := 0
+	for i := range bufA {
+		if bufA[i] == 0 {
+			zeros++
+		}
+	}
+	if zeros == len(bufA) {
+		t.Fatal("fresh reader returned all zeros")
+	}
+	if string(bufA) == string(bufB) {
+		t.Fatal("two fresh readers returned identical bytes")
+	}
+}
+
+func TestSameHostSetAndOverlap(t *testing.T) {
+	a := []string{"ed25519:1", "ed25519:2", "ed25519:3"}
+	if !sameHostSet(a, []string{"ed25519:3", "ed25519:1", "ed25519:2"}) {
+		t.Fatal("expected same host set")
+	}
+	if sameHostSet(a, []string{"ed25519:1", "ed25519:2"}) {
+		t.Fatal("different sizes must not match")
+	}
+	if sameHostSet(a, []string{"ed25519:1", "ed25519:2", "ed25519:4"}) {
+		t.Fatal("different membership must not match")
+	}
+	if got := hostOverlap(a, []string{"ed25519:2", "ed25519:3", "ed25519:4"}); got != 2 {
+		t.Fatalf("overlap = %d, want 2", got)
+	}
+}
+
+func TestRunStateRoundTrip(t *testing.T) {
+	path := t.TempDir() + "/state.json"
+	tray := make([]string, trayHostCount)
+	for i := range tray {
+		tray[i] = "ed25519:" + string(rune('a'+i%26)) + string(rune('0'+i/26))
+	}
+	st := runState{
+		SchemaVersion:       schemaVersion,
+		ObjectKey:           "aa",
+		Slabs:               4,
+		UploadedBytes:       4 * uploadSlabBytes,
+		Profile:             "acct605",
+		TrayHosts:           tray,
+		TrayRequested:       trayHostCount,
+		TrayGeo:             &geoPoint{Lat: 1.5, Lon: -2.5},
+		TrayFetchedAt:       "2026-12-30T00:00:00Z",
+		TrayPreviousOverlap: 3,
+		UploadStartedAt:     "2026-12-30T00:00:01Z",
+		UploadFinishedAt:    "2026-12-30T00:10:01Z",
+		UploadDurationMs:    600000,
+		UploadCompleted:     true,
+	}
+	if err := writeRunState(path, st); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readRunState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ObjectKey != st.ObjectKey || got.Slabs != st.Slabs || len(got.TrayHosts) != trayHostCount ||
+		got.TrayGeo == nil || got.TrayGeo.Lat != 1.5 || got.TrayGeo.Lon != -2.5 ||
+		got.UploadDurationMs != 600000 || got.TrayPreviousOverlap != 3 {
+		t.Fatalf("round trip mismatch: %+v", got)
+	}
+	// A short tray must be rejected.
+	st.TrayHosts = tray[:10]
+	if err := writeRunState(path, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRunState(path); err == nil {
+		t.Fatal("expected error for short tray")
+	}
+}
+
+func TestReportPhaseFields(t *testing.T) {
+	started := time.Unix(1000, 0).UTC()
+	report, _ := buildShardReport(types.Hash256{}, siastorage.NewEmptyObject(), downloadOutcome{
+		started:  started,
+		finished: started.Add(time.Second),
+		duration: time.Second,
+	}, reportBase{phaseMarkerEpoch: 940})
+	if report.PhaseMarkerEpoch != 940 {
+		t.Fatalf("phase_marker_epoch = %d, want 940", report.PhaseMarkerEpoch)
+	}
+	if report.PhaseOffsetS != 60 {
+		t.Fatalf("phase_offset_s = %d, want 60", report.PhaseOffsetS)
 	}
 }
