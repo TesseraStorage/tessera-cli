@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os/user"
 	"runtime"
 	"sync"
@@ -11,6 +14,8 @@ import (
 	"time"
 
 	"go.sia.tech/core/types"
+	"go.sia.tech/indexd/api/appclient"
+	"go.sia.tech/indexd/hosts"
 	"go.sia.tech/siastorage"
 )
 
@@ -237,5 +242,48 @@ func TestReportPhaseFields(t *testing.T) {
 	}
 	if report.PhaseOffsetS != 60 {
 		t.Fatalf("phase_offset_s = %d, want 60", report.PhaseOffsetS)
+	}
+}
+
+// A transient 5xx from the doorway (Cloudflare 502 on a slow hostfilter
+// response) must not kill the probe run at the tray fetch: prepareFreshTray
+// retries within its attempt budget.
+func TestPrepareFreshTrayRetries5xx(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/hosts" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		infos := make([]hosts.HostInfo, trayHostCount)
+		for i := range infos {
+			var pk types.PublicKey
+			pk[0] = byte(i + 1)
+			infos[i].PublicKey = pk
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(infos)
+	}))
+	defer srv.Close()
+
+	ac := appclient.NewClient(srv.URL)
+	tr, err := prepareFreshTray(context.Background(), ac, types.GeneratePrivateKey(), nil)
+	if err != nil {
+		t.Fatalf("prepareFreshTray: %v", err)
+	}
+	if len(tr.keys) != trayHostCount {
+		t.Fatalf("got %d tray hosts, want %d", len(tr.keys), trayHostCount)
+	}
+	if calls != 2 {
+		t.Fatalf("server saw %d requests, want 2 (one 502 then one 200)", calls)
 	}
 }
