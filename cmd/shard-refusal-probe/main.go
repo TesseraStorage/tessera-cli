@@ -1153,6 +1153,21 @@ func prepareFreshTray(ctx context.Context, ac *appclient.Client, appKey types.Pr
 		}
 		trayInfos, herr := ac.Hosts(ctx, appKey, api.WithLimit(trayHostCount), withGeoPoint(lat, lon))
 		if herr != nil {
+			// A 5xx from the doorway (Cloudflare 502 on a slow hostfilter
+			// response, 503, 504) is transient: redraw the geo point and retry
+			// within the attempt budget instead of abandoning the run. On
+			// 2027-01-02 08:24Z the scheduled probe died here after one 502
+			// and wrote no report.
+			var he *appclient.HTTPError
+			if errors.As(herr, &he) && he.StatusCode >= 500 && attempt < trayAttempts-1 {
+				lastTrayErr = fmt.Errorf("fetch tray (attempt %d): %w", attempt+1, herr)
+				select {
+				case <-ctx.Done():
+					return t, fmt.Errorf("fetch tray: %w", herr)
+				case <-time.After(time.Duration(attempt+1) * 2 * time.Second):
+				}
+				continue
+			}
 			return t, fmt.Errorf("fetch tray: %w", herr)
 		}
 		trayAt := time.Now().UTC()
