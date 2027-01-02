@@ -949,6 +949,34 @@ func buildSDK(prof profile, appKey types.PrivateKey, hints bool, extra ...siasto
 	return builder.SDK(appKey, opts...)
 }
 
+// isTransient5xx reports whether err is an HTTP 5xx answer from the doorway
+// (appclient.CheckAppAuth formats it as "unexpected status code 502: ...").
+func isTransient5xx(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "unexpected status code 5")
+}
+
+// sdkConnectAttempts bounds buildSDKRetry against a transient 5xx on the
+// SDK's connect path (GET /auth/check). 2027-01-02 10:38Z: the probe died on
+// connect with "failed to check app auth: unexpected status code 502" right
+// after a hostfilter/indexd restart.
+const sdkConnectAttempts = 4
+
+func buildSDKRetry(prof profile, appKey types.PrivateKey, hints bool, extra ...siastorage.Option) (*siastorage.SDK, error) {
+	var err error
+	for attempt := 1; attempt <= sdkConnectAttempts; attempt++ {
+		var sdk *siastorage.SDK
+		sdk, err = buildSDK(prof, appKey, hints, extra...)
+		if err == nil {
+			return sdk, nil
+		}
+		if !isTransient5xx(err) || attempt == sdkConnectAttempts {
+			break
+		}
+		time.Sleep(time.Duration(attempt) * 2 * time.Second)
+	}
+	return nil, err
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "profiles" {
 		profiles, err := readProfiles(configPath())
@@ -1028,7 +1056,7 @@ func runDownloadCommand(args []string, profileName, indexer, appKeyHex, appKeyFi
 	}
 
 	ctx := context.Background()
-	sdk, err := buildSDK(prof, appKey, hints)
+	sdk, err := buildSDKRetry(prof, appKey, hints)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "connect: %v\n", err)
 		return 1
@@ -1306,7 +1334,7 @@ func runFreshCommand(args []string, profileName, indexer, appKeyHex, appKeyFile 
 		return 1
 	}
 
-	sdk, err := buildSDK(prof, appKey, hints,
+	sdk, err := buildSDKRetry(prof, appKey, hints,
 		siastorage.WithHostQueryOptions(api.WithLimit(trayHostCount), withGeoPoint(tray.lat, tray.lon)))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "connect: %v\n", err)
@@ -1431,7 +1459,7 @@ func runDownloadOnlyCommand(ctx context.Context, statePath string, df *downloadF
 	}
 	prevs := loadPreviousProbeReports(*df.reportPath, 5)
 
-	sdk, err := buildSDK(prof, appKey, hints,
+	sdk, err := buildSDKRetry(prof, appKey, hints,
 		siastorage.WithHostQueryOptions(api.WithLimit(trayHostCount), withGeoPoint(st.TrayGeo.Lat, st.TrayGeo.Lon)))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "connect: %v\n", err)
