@@ -287,3 +287,21 @@ func TestPrepareFreshTrayRetries5xx(t *testing.T) {
 		t.Fatalf("server saw %d requests, want 2 (one 502 then one 200)", calls)
 	}
 }
+
+func TestIsTransient5xx(t *testing.T) {
+	if !isTransient5xx(errors.New("failed to check app auth: unexpected status code 502: error code: 502")) {
+		t.Fatal("502 not treated as transient")
+	}
+	if !isTransient5xx(errors.New("unexpected status code 503: busy")) {
+		t.Fatal("503 not treated as transient")
+	}
+	if isTransient5xx(errors.New("unexpected status code 401: nope")) {
+		t.Fatal("401 treated as transient")
+	}
+	if isTransient5xx(context.DeadlineExceeded) {
+		t.Fatal("ctx deadline treated as transient")
+	}
+	if isTransient5xx(nil) {
+		t.Fatal("nil treated as transient")
+	}
+}
